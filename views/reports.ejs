@@ -41,7 +41,7 @@
                     <select name="agent" class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-white focus:outline-none focus:border-indigo-500">
                         <option value="ALL" <%= rAgent === 'ALL' ? 'selected' : '' %>>Whole Team</option>
                         <% agents.forEach(a => { %>
-                            <option value="<%= a.username %>" <%= rAgent === a.username ? 'selected' : '' %>><%= a.full_name %></option>
+                            <option value="<%= a.username %>" <%= rAgent === a.username ? 'selected' : '' %>><%= a.full_name %><%= a.active === 0 ? ' (inactive)' : '' %></option>
                         <% }) %>
                     </select>
                 </div>

@@ -124,6 +124,32 @@ db.serialize(() => {
     )`);
     db.run(`ALTER TABLE users ADD COLUMN email TEXT`, () => {});
     db.run(`ALTER TABLE users ADD COLUMN session_version INTEGER DEFAULT 0`, () => {});
+    db.run(`ALTER TABLE users ADD COLUMN active INTEGER DEFAULT 1`, () => {});
+    db.run(`ALTER TABLE users ADD COLUMN deleted_at INTEGER`, () => {});
+    db.run(`ALTER TABLE users ADD COLUMN deleted_by TEXT`, () => {});
+    db.run(`CREATE TABLE IF NOT EXISTS audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        actor_username TEXT,
+        actor_role TEXT,
+        action TEXT NOT NULL,
+        target_type TEXT,
+        target_id TEXT,
+        details TEXT,
+        ip TEXT,
+        user_agent TEXT,
+        created_at INTEGER NOT NULL
+    )`);
+    db.run(`CREATE TABLE IF NOT EXISTS break_state (
+        username TEXT PRIMARY KEY,
+        shift_key TEXT,
+        status TEXT NOT NULL DEFAULT 'off',
+        started_at INTEGER,
+        b1_rem INTEGER NOT NULL DEFAULT 30,
+        b2_rem INTEGER NOT NULL DEFAULT 15,
+        b3_rem INTEGER NOT NULL DEFAULT 15,
+        exceed_min INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER
+    )`);
     db.run(`CREATE TABLE IF NOT EXISTS links (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         username TEXT,
@@ -173,6 +199,12 @@ db.serialize(() => {
     db.run(`CREATE INDEX IF NOT EXISTS idx_links_username_submitted ON links(username, submitted_at)`);
     db.run(`CREATE INDEX IF NOT EXISTS idx_break_log_username_ended ON break_log(username, ended_at)`);
     db.run(`CREATE INDEX IF NOT EXISTS idx_break_log_day_username ON break_log(day, username)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor_username, created_at)`);
+    ['mon','tue','wed','thu','fri','sat','sun'].forEach((d) => {
+        db.run(`UPDATE schedules SET ${d} = 'OFF' WHERE TRIM(UPPER(${d})) LIKE 'OFF - %'`, () => {});
+        db.run(`UPDATE users SET ${d} = 'OFF' WHERE TRIM(UPPER(${d})) LIKE 'OFF - %'`, () => {});
+    });
     // Secure bootstrap only: no default users are seeded. On a truly empty
     // database, an Owner is created only when BOOTSTRAP_ADMIN_PASSWORD is set.
     db.get(`SELECT COUNT(*) AS c FROM users`, (err, row) => {
@@ -220,8 +252,8 @@ app.get('/', (req, res) => {
 function loadAuth(req, res, next) {
     const c = req.signedCookies || {};
     if (!c.auth_user) { req.auth = { user: null, role: null }; return next(); }
-    db.get(`SELECT id, username, full_name, role, session_version FROM users WHERE username = ?`, [c.auth_user], (err, row) => {
-        if (err || !row || String(row.session_version || 0) !== String(c.auth_version || '0')) {
+    db.get(`SELECT id, username, full_name, role, session_version, active FROM users WHERE username = ?`, [c.auth_user], (err, row) => {
+        if (err || !row || row.active === 0 || String(row.session_version || 0) !== String(c.auth_version || '0')) {
             clearAuthCookies(res);
             req.auth = { user: null, role: null };
             return next();
@@ -306,6 +338,109 @@ function getWeekStart(d) {
     x.setDate(x.getDate() - diff);
     const y = x.getFullYear(), m = String(x.getMonth() + 1).padStart(2, '0'), dd = String(x.getDate()).padStart(2, '0');
     return `${y}-${m}-${dd}`;
+}
+
+function normalizeWeekStartStr(v) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(v || '')) return getWeekStart(new Date());
+    const parts = v.split('-').map(Number);
+    const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+    if (Number.isNaN(dt.getTime())) return getWeekStart(new Date());
+    return getWeekStart(dt);
+}
+function normalizeScheduleCell(v) {
+    const value = String(v || '').trim().toUpperCase();
+    if (value === 'OFF') return 'OFF';
+    const m = value.match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+    if (!m) return null;
+    const sh = parseInt(m[1], 10), sm = parseInt(m[2], 10), eh = parseInt(m[3], 10), em = parseInt(m[4], 10);
+    if (sh > 23 || eh > 23 || sm > 59 || em > 59) return null;
+    if (sh === eh && sm === em) return null;
+    return `${String(sh).padStart(2, '0')}:${m[2]} - ${String(eh).padStart(2, '0')}:${m[4]}`;
+}
+function validateScheduleDays(input) {
+    const out = {};
+    for (const d of ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']) {
+        const raw = input && input[d] !== undefined ? input[d] : 'OFF';
+        const normalized = normalizeScheduleCell(raw);
+        if (!normalized) return { error: `Invalid schedule for ${d}: use OFF or HH:MM - HH:MM.` };
+        out[d] = normalized;
+    }
+    return { days: out };
+}
+function logAudit(req, action, targetType, targetId, details) {
+    const auth = req ? getAuth(req) : { user: null, role: null };
+    db.run(`INSERT INTO audit_log (actor_username, actor_role, action, target_type, target_id, details, ip, user_agent, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [auth.user || null, auth.role || null, action, targetType || null, targetId ? String(targetId) : null,
+         JSON.stringify(details || {}), req ? (req.ip || null) : null, req ? (req.get('User-Agent') || null) : null, Date.now()], () => {});
+}
+function getTeamShiftStartMs(now) {
+    const x = new Date(now);
+    x.setHours(12, 0, 0, 0);
+    if (now.getHours() < 12) x.setDate(x.getDate() - 1);
+    return x.getTime();
+}
+const BREAK_TOTALS = { break1: 30, break2: 15, break3: 15 };
+function breakRemColumn(status) { return status === 'break1' ? 'b1_rem' : (status === 'break2' ? 'b2_rem' : 'b3_rem'); }
+function closeOpenBreaks(username, endedAt, cb) {
+    db.all(`SELECT id, allowance_min, started_at FROM break_log WHERE username = ? AND ended_at IS NULL ORDER BY id`, [username], (err, rows) => {
+        const open = rows || [];
+        if (open.length === 0) return cb();
+        let pending = open.length;
+        open.forEach((r) => {
+            const elapsed = Math.max(0, Math.ceil((endedAt - r.started_at) / 60000));
+            const exceeded = Math.max(0, elapsed - (r.allowance_min || 0));
+            db.run(`UPDATE break_log SET ended_at = ?, elapsed_min = ?, exceeded_min = ? WHERE id = ?`,
+                [endedAt, elapsed, exceeded, r.id], () => { if (--pending === 0) cb(); });
+        });
+    });
+}
+function initialBreakState(username, shiftKey, cb) {
+    const state = { username, shift_key: shiftKey, status: 'off', started_at: null, b1_rem: 30, b2_rem: 15, b3_rem: 15, exceed_min: 0 };
+    db.all(`SELECT break_num, allowance_min, started_at, ended_at, elapsed_min, exceeded_min FROM break_log WHERE username = ? AND day = ? ORDER BY id`, [username, getShiftDate()], (err, rows) => {
+        const used = { 1: 0, 2: 0, 3: 0 };
+        let open = null;
+        (rows || []).forEach((r) => {
+            if (r.ended_at) {
+                if (used[r.break_num] !== undefined) used[r.break_num] += r.elapsed_min || 0;
+                state.exceed_min += r.exceeded_min || 0;
+            } else {
+                open = r;
+            }
+        });
+        state.b1_rem = Math.max(0, 30 - used[1]);
+        state.b2_rem = Math.max(0, 15 - used[2]);
+        state.b3_rem = Math.max(0, 15 - used[3]);
+        if (open) {
+            state.status = 'break' + open.break_num;
+            state.started_at = open.started_at;
+            state[breakRemColumn(state.status)] = open.allowance_min || BREAK_TOTALS[state.status];
+        }
+        db.run(`INSERT OR REPLACE INTO break_state (username, shift_key, status, started_at, b1_rem, b2_rem, b3_rem, exceed_min, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [state.username, state.shift_key, state.status, state.started_at, state.b1_rem, state.b2_rem, state.b3_rem, state.exceed_min, Date.now()], () => cb(state));
+    });
+}
+function getBreakState(username, schedFor, now, cb) {
+    const shiftKey = getAgentShiftKey(schedFor, now);
+    db.get(`SELECT * FROM break_state WHERE username = ?`, [username], (err, row) => {
+        if (!row) return initialBreakState(username, shiftKey, cb);
+        if (row.shift_key !== shiftKey) {
+            let cutoff = now.getTime();
+            const m = String(shiftKey).match(/^(?:ended|shift):(\d+)$/);
+            if (m) cutoff = parseInt(m[1], 10);
+            return closeOpenBreaks(username, cutoff, () => {
+                const fresh = { username, shift_key: shiftKey, status: 'off', started_at: null, b1_rem: 30, b2_rem: 15, b3_rem: 15, exceed_min: 0 };
+                db.run(`UPDATE break_state SET shift_key = ?, status = 'off', started_at = NULL, b1_rem = 30, b2_rem = 15, b3_rem = 15, exceed_min = 0, updated_at = ? WHERE username = ?`,
+                    [shiftKey, Date.now(), username], () => cb(fresh));
+            });
+        }
+        cb(row);
+    });
+}
+function saveBreakState(state, cb) {
+    db.run(`UPDATE break_state SET shift_key = ?, status = ?, started_at = ?, b1_rem = ?, b2_rem = ?, b3_rem = ?, exceed_min = ?, updated_at = ? WHERE username = ?`,
+        [state.shift_key, state.status, state.started_at, state.b1_rem, state.b2_rem, state.b3_rem, state.exceed_min, Date.now(), state.username], () => cb && cb());
 }
 
 // Add n days to a 'YYYY-MM-DD' date string.
@@ -474,7 +609,7 @@ function getShiftProgressInfo(schedFor, now) {
 // unparseable — callers then fall back to the system shift date.
 function getAgentShiftStartMs(schedFor, now) {
     const parseStart = (sched) => {
-        const m = typeof sched === 'string' && sched.match(/(\d{1,2}):(\d{2})/);
+        const m = typeof sched === 'string' && sched.match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
         return m ? { h: parseInt(m[1], 10), m: parseInt(m[2], 10) } : null;
     };
     const atTime = (d, t) => {
@@ -490,7 +625,7 @@ function getAgentShiftStartMs(schedFor, now) {
     y.setDate(y.getDate() - 1);
     const yStart = parseStart(schedFor(y));
     if (yStart) return atTime(y, yStart);
-    return null;
+    return getTeamShiftStartMs(now);
 }
 
 app.get('/login', (req, res) => {
@@ -505,8 +640,9 @@ app.post('/login', (req, res) => {
         return res.status(429).render('login', { error: 'Too many attempts. Please try again later.' });
     }
     db.get(`SELECT * FROM users WHERE username = ?`, [username], (err, user) => {
-        if (err || !user) {
+        if (err || !user || user.active === 0) {
             recordAttempt(key);
+            logAudit(req, 'auth.login_failed', 'user', username, { username });
             return res.render('login', { error: 'Invalid username or password' });
         }
         const stored = user.password || '';
@@ -514,12 +650,14 @@ app.post('/login', (req, res) => {
         const ok = isHash ? bcrypt.compareSync(password, stored) : password === stored;
         if (!ok) {
             recordAttempt(key);
+            logAudit(req, 'auth.login_failed', 'user', username, { username });
             return res.render('login', { error: 'Invalid username or password' });
         }
         if (user.role === 'agent' && user.username !== 'jared' && isMobileUA(req.get('User-Agent'))) {
             return res.render('login', { error: "This page isn't supported on mobile devices." });
         }
         clearAttempts(key);
+        logAudit(req, 'auth.login', 'user', user.username, { role: user.role });
         if (!isHash) {
             db.run(`UPDATE users SET password = ? WHERE id = ?`, [bcrypt.hashSync(password, 10), user.id]);
         }
@@ -558,43 +696,20 @@ app.get('/agent/:username', blockAgentOnMobile, (req, res) => {
         const days = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
         const todayDayKey = days[new Date().getDay()];
 
-        // Breaks reset with the agent's own shift. break_shift_<username> records which
-        // shift the break cookies belong to; a new shift means fresh 30/15/15 breaks,
-        // whether the browser stayed open or was closed.
-        const breakShiftKey = getAgentShiftKey(schedFor, schedNow);
-        // Break-tracking hygiene: close break_log rows from previous shifts so the
-        // manager's live list never shows stale breaks.
-        const progInfo = getShiftProgressInfo(schedFor, schedNow);
-        if (progInfo.state === 'in' && progInfo.startMs) {
-            db.run(`UPDATE break_log SET ended_at = ? WHERE username = ? AND ended_at IS NULL AND started_at < ?`,
-                [Date.now(), user.username, progInfo.startMs], () => {});
-        } else {
-            db.run(`UPDATE break_log SET ended_at = ? WHERE username = ? AND ended_at IS NULL`,
-                [Date.now(), user.username], () => {});
-        }
-        const ownBreaks = loggedRole === 'agent' && loggedUser === requestedUsername;
-        let b1Rem, b2Rem, b3Rem, breakStatus, breakStartTime, breakExceed;
-        if (ownBreaks && req.cookies[`break_shift_${user.username}`] !== breakShiftKey) {
-            b1Rem = 30; b2Rem = 15; b3Rem = 15;
-            breakStatus = 'off'; breakStartTime = null; breakExceed = 0;
-            res.clearCookie(`break_${user.username}`);
-            res.clearCookie(`break_start_${user.username}`);
-            res.clearCookie(`b1_rem_${user.username}`);
-            res.clearCookie(`b2_rem_${user.username}`);
-            res.clearCookie(`b3_rem_${user.username}`);
-            res.clearCookie(`exceed_${user.username}`);
-            res.cookie(`break_shift_${user.username}`, breakShiftKey, { httpOnly: true });
-        } else {
-            b1Rem = req.cookies[`b1_rem_${user.username}`] !== undefined ? parseInt(req.cookies[`b1_rem_${user.username}`]) : 30;
-            b2Rem = req.cookies[`b2_rem_${user.username}`] !== undefined ? parseInt(req.cookies[`b2_rem_${user.username}`]) : 15;
-            b3Rem = req.cookies[`b3_rem_${user.username}`] !== undefined ? parseInt(req.cookies[`b3_rem_${user.username}`]) : 15;
-            breakStatus = req.cookies[`break_${user.username}`] || 'off';
-            breakStartTime = req.cookies[`break_start_${user.username}`] || null;
-            breakExceed = req.cookies[`exceed_${user.username}`] !== undefined ? parseInt(req.cookies[`exceed_${user.username}`]) : 0;
-        }
+        // Server-side break state: the database is the source of truth, so the
+        // agent page, manager live view and any browser all agree. State resets
+        // when the agent's own shift ends (shift key change), preserving the
+        // established 30/15/15 behaviour.
+        getBreakState(user.username, schedFor, schedNow, (breakState) => {
+        const b1Rem = breakState.b1_rem;
+        const b2Rem = breakState.b2_rem;
+        const b3Rem = breakState.b3_rem;
+        const breakStatus = breakState.status || 'off';
+        const breakStartTime = breakState.started_at || null;
+        const breakExceed = breakState.exceed_min || 0;
 
         db.get(`SELECT value FROM meta WHERE key = 'schedule_range'`, (err, metaRow) => {
-            const scheduleRange = metaRow ? metaRow.value : 'Current Week Schedule';
+            const scheduleRange = formatWeekLabel(getWeekStart(schedNow));
 
             db.get(`SELECT COUNT(*) as count FROM links WHERE username = ? AND date = ?`, [user.username, shiftDate], (err, row) => {
                 const userLinksCount = row ? row.count : 0;
@@ -634,6 +749,7 @@ app.get('/agent/:username', blockAgentOnMobile, (req, res) => {
                         // EOD report button (every agent, on their own page): opens the /eod-report page.
                         renderAgentPage(ownPage ? true : null);
                         });
+                        }); // end getBreakState
                     });
                 });
             });
@@ -650,7 +766,7 @@ app.get('/eod-report', blockAgentOnMobile, (req, res) => {
         return res.redirect('/login');
     }
     const eodDate = addDaysStr(getShiftDate(), -1);
-    db.all(`SELECT u.full_name,
+    db.all(`SELECT u.full_name, u.active,
             SUM(CASE WHEN l.id IS NOT NULL AND COALESCE(l.is_followup,0)=0 THEN 1 ELSE 0 END) as links,
             SUM(CASE WHEN COALESCE(l.is_followup,0)=1 THEN 1 ELSE 0 END) as followups,
             COUNT(l.id) as total
@@ -737,13 +853,6 @@ function isOwnShiftDuplicate(username, link, cb) {
         db.get(`SELECT * FROM users WHERE username = ?`, [username], (err, user) => {
             if (err || !user) return cb(false);
             const shiftStartMs = getAgentShiftStartMs(schedFor, now);
-            if (shiftStartMs === null) {
-                // No usable schedule (OFF / unparseable): fall back to the system shift date
-                const shiftDate = getShiftDate();
-                db.get(`SELECT id FROM links WHERE link = ? AND username = ? AND date = ?`,
-                    [link, username, shiftDate], (err, row) => cb(!!row));
-                return;
-            }
             // Same agent + same link + logged since this agent's shift started.
             // (The IS NULL branch covers links saved before submitted_at existed.)
             db.get(`SELECT id FROM links WHERE link = ? AND username = ?
@@ -801,69 +910,76 @@ app.post('/delete-link/:username', blockAgentOnMobile, (req, res) => {
     }
     const linkId = parseInt(req.body.link_id);
     if (!linkId) return res.redirect(`/agent/${requestedUsername}`);
-    db.run(`DELETE FROM links WHERE id = ? AND username = ? AND date = ?`, [linkId, requestedUsername, getShiftDate()], () => {
-        res.redirect(`/agent/${requestedUsername}?success=` + encodeURIComponent('Link deleted.'));
+    db.get(`SELECT id, link, date, is_followup FROM links WHERE id = ? AND username = ? AND date = ?`, [linkId, requestedUsername, getShiftDate()], (err, row) => {
+        db.run(`DELETE FROM links WHERE id = ? AND username = ? AND date = ?`, [linkId, requestedUsername, getShiftDate()], function () {
+            if (row && this.changes > 0) logAudit(req, 'link.delete', 'link', row.id, { link: row.link, date: row.date, is_followup: row.is_followup || 0 });
+            res.redirect(`/agent/${requestedUsername}?success=` + encodeURIComponent('Link deleted.'));
+        });
     });
 });
 
 app.post('/toggle-break/:username', blockAgentOnMobile, (req, res) => {
     const requestedUsername = req.params.username;
     const { user: loggedUser, role: loggedRole } = getAuth(req);
-
     if (!loggedUser || loggedRole !== 'agent' || loggedUser !== requestedUsername) {
         return res.redirect('/login');
     }
-
     const newStatus = ['off', 'break1', 'break2', 'break3'].includes(req.body.status) ? req.body.status : 'off';
-    const currentStatus = req.cookies[`break_${requestedUsername}`] || 'off';
-    const startTime = req.cookies[`break_start_${requestedUsername}`];
-
-    if (currentStatus !== 'off' && newStatus === 'off' && startTime) {
-        const elapsedSecs = Math.max(0, Math.floor((Date.now() - parseInt(startTime)) / 1000));
-        const elapsedMins = Math.ceil(elapsedSecs / 60);
-
-        let remKey = currentStatus === 'break1' ? `b1_rem_${requestedUsername}` : (currentStatus === 'break2' ? `b2_rem_${requestedUsername}` : `b3_rem_${requestedUsername}`);
-        let currentRem = req.cookies[remKey] !== undefined ? parseInt(req.cookies[remKey]) : (currentStatus === 'break1' ? 30 : 15);
-        if (!Number.isFinite(currentRem)) currentRem = currentStatus === 'break1' ? 30 : 15;
-        currentRem = Math.max(0, Math.min(currentStatus === 'break1' ? 30 : 15, currentRem));
-        const breakTotal = currentStatus === 'break1' ? 30 : 15;
-        const breakLabel = currentStatus === 'break1' ? 'Break 1' : (currentStatus === 'break2' ? 'Break 2' : 'Break 3');
-        const exceededMins = Math.max(0, elapsedMins - currentRem);
-
-        currentRem = Math.max(0, currentRem - elapsedMins);
-        res.cookie(remKey, currentRem, { httpOnly: true });
-        res.clearCookie(`break_start_${requestedUsername}`);
-        // Break tracking: close the open break_log row for this break.
-        db.run(`UPDATE break_log SET ended_at = ?, elapsed_min = ?, exceeded_min = ? WHERE username = ? AND ended_at IS NULL`,
-            [Date.now(), elapsedMins, exceededMins, requestedUsername], () => {});
-
-        if (exceededMins > 0) {
-            const prevExceedRaw = req.cookies[`exceed_${requestedUsername}`] !== undefined ? parseInt(req.cookies[`exceed_${requestedUsername}`]) : 0;
-            const prevExceed = Number.isFinite(prevExceedRaw) ? Math.max(0, prevExceedRaw) : 0;
-            res.cookie(`exceed_${requestedUsername}`, prevExceed + exceededMins, { httpOnly: true });
-            res.cookie(`break_${requestedUsername}`, 'off', { httpOnly: true });
-            return res.redirect(`/agent/${requestedUsername}?breaknotice=` + encodeURIComponent(`Break ended — you went ${exceededMins} min over your ${breakLabel} (${breakTotal} min). ${exceededMins} min deducted from overall break time.`));
-        }
-    }
-
-    if (newStatus !== 'off') {
-        res.cookie(`break_start_${requestedUsername}`, Date.now(), { httpOnly: true });
-        // Break tracking: close any still-open row (stale), then log the new break.
-        // The agent's own cookie timer is untouched.
-        const startBn = newStatus === 'break2' ? 2 : (newStatus === 'break3' ? 3 : 1);
-        const startAllow = startBn === 1 ? 30 : 15;
-        const startMs = Date.now();
-        db.run(`UPDATE break_log SET ended_at = ? WHERE username = ? AND ended_at IS NULL`, [startMs, requestedUsername], () => {
-            db.get(`SELECT full_name FROM users WHERE username = ?`, [requestedUsername], (err, u) => {
-                db.run(`INSERT INTO break_log (username, full_name, break_num, allowance_min, started_at, day)
-                        VALUES (?, ?, ?, ?, ?, ?)`,
-                    [requestedUsername, (u && u.full_name) || requestedUsername, startBn, startAllow, startMs, getTodayStr()], () => {});
+    const now = new Date();
+    loadSchedFor(requestedUsername, now, (schedFor) => {
+        db.get(`SELECT * FROM users WHERE username = ? AND role = 'agent' AND COALESCE(active,1) = 1`, [requestedUsername], (err, user) => {
+            if (!user) return res.redirect('/login');
+            getBreakState(requestedUsername, schedFor, now, (state) => {
+                if (newStatus === state.status) {
+                    return res.redirect(`/agent/${requestedUsername}`);
+                }
+                const endCurrent = (done) => {
+                    if (state.status === 'off' || !state.started_at) return done(0, null);
+                    const elapsedMins = Math.max(0, Math.ceil((Date.now() - state.started_at) / 60000));
+                    const col = breakRemColumn(state.status);
+                    const currentRem = Math.max(0, Math.min(BREAK_TOTALS[state.status], state[col] || 0));
+                    const exceededMins = Math.max(0, elapsedMins - currentRem);
+                    state[col] = Math.max(0, currentRem - elapsedMins);
+                    state.exceed_min = (state.exceed_min || 0) + exceededMins;
+                    const endedStatus = state.status;
+                    db.run(`UPDATE break_log SET ended_at = ?, elapsed_min = ?, exceeded_min = ?
+                            WHERE id = (SELECT id FROM break_log WHERE username = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1)`,
+                        [Date.now(), elapsedMins, exceededMins, requestedUsername], () => done(exceededMins, endedStatus));
+                };
+                endCurrent((exceededMins, endedStatus) => {
+                    if (newStatus === 'off') {
+                        state.status = 'off';
+                        state.started_at = null;
+                        return saveBreakState(state, () => {
+                            if (exceededMins > 0 && endedStatus) {
+                                const breakLabel = endedStatus === 'break1' ? 'Break 1' : (endedStatus === 'break2' ? 'Break 2' : 'Break 3');
+                                return res.redirect(`/agent/${requestedUsername}?breaknotice=` + encodeURIComponent(`Break ended — you went ${exceededMins} min over your ${breakLabel} (${BREAK_TOTALS[endedStatus]} min). ${exceededMins} min deducted from overall break time.`));
+                            }
+                            res.redirect(`/agent/${requestedUsername}`);
+                        });
+                    }
+                    const col = breakRemColumn(newStatus);
+                    const allowance = state[col] || 0;
+                    if (allowance <= 0) {
+                        state.status = 'off';
+                        state.started_at = null;
+                        return saveBreakState(state, () => res.redirect(`/agent/${requestedUsername}?error=` + encodeURIComponent('No time remaining for this break.')));
+                    }
+                    const startMs = Date.now();
+                    const startBn = newStatus === 'break2' ? 2 : (newStatus === 'break3' ? 3 : 1);
+                    closeOpenBreaks(requestedUsername, startMs, () => {
+                        db.run(`INSERT INTO break_log (username, full_name, break_num, allowance_min, started_at, day)
+                                VALUES (?, ?, ?, ?, ?, ?)`,
+                            [requestedUsername, user.full_name, startBn, allowance, startMs, getShiftDate()], () => {
+                                state.status = newStatus;
+                                state.started_at = startMs;
+                                saveBreakState(state, () => res.redirect(`/agent/${requestedUsername}`));
+                            });
+                    });
+                });
             });
         });
-    }
-
-    res.cookie(`break_${requestedUsername}`, newStatus, { httpOnly: true });
-    res.redirect(`/agent/${requestedUsername}`);
+    });
 });
 
 // Owner-only database backup download (migration / offsite backup).
@@ -901,7 +1017,7 @@ function getReportData(usernameOrAll, period, refDate, cb, customRange) {
         from = to = refDate;
         label = 'Day: ' + refDate;
     }
-    let userQ = `SELECT username, full_name FROM users WHERE role = 'agent'`;
+    let userQ = `SELECT username, full_name, active FROM users WHERE role = 'agent'`;
     const userP = [];
     if (usernameOrAll !== 'ALL') { userQ += ` AND username = ?`; userP.push(usernameOrAll); }
     userQ += ` ORDER BY full_name`;
@@ -916,7 +1032,7 @@ function getReportData(usernameOrAll, period, refDate, cb, customRange) {
         linkQ += ` GROUP BY username, date`;
         db.all(linkQ, linkP, (err2, rows) => {
             const byAgent = {};
-            (agents || []).forEach(a => { byAgent[a.username] = { full_name: a.full_name, links: 0, followups: 0, total: 0, days: {} }; });
+            (agents || []).forEach(a => { byAgent[a.username] = { full_name: a.full_name, active: a.active !== 0, links: 0, followups: 0, total: 0, days: {} }; });
             (rows || []).forEach(r => {
                 if (!byAgent[r.username]) return;
                 const ag = byAgent[r.username];
@@ -949,7 +1065,7 @@ app.get('/manager/reports', requireManager, (req, res) => {
     const { user: loggedUser, role: loggedRole } = getAuth(req);
     const { rAgent, rPeriod, rDate, rFrom, rTo, wantReport } = parseReportQuery(req);
     const renderPage = (report) => {
-        db.all(`SELECT username, full_name FROM users WHERE role = 'agent' ORDER BY full_name`, (err, agents) => {
+        db.all(`SELECT username, full_name, active FROM users WHERE role = 'agent' ORDER BY full_name`, (err, agents) => {
             res.render('reports', {
                 agents: agents || [],
                 isOwner: loggedRole === 'owner',
@@ -968,7 +1084,6 @@ app.get('/manager', requireManager, (req, res) => {
     const isOwner = loggedRole === 'owner';
 
     const selectedAgent = /^[a-z0-9._-]{1,64}$/i.test(req.query.agent || '') ? req.query.agent : '';
-    // Date-range filter: ?from=YYYY-MM-DD & ?to=YYYY-MM-DD (legacy ?date= = single day).
     let selectedFrom = req.query.from || '';
     let selectedTo = req.query.to || '';
     const legacyDate = req.query.date || '';
@@ -976,89 +1091,101 @@ app.get('/manager', requireManager, (req, res) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(selectedFrom)) selectedFrom = '';
     if (!/^\d{4}-\d{2}-\d{2}$/.test(selectedTo)) selectedTo = '';
     if (selectedFrom && selectedTo && selectedFrom > selectedTo) { const t = selectedFrom; selectedFrom = selectedTo; selectedTo = t; }
+    const pageSize = 50;
+    const page = Math.max(1, parseInt(req.query.page || '1', 10) || 1);
 
-    let query = `SELECT * FROM links WHERE 1=1`;
+    let where = ` WHERE 1=1`;
     let params = [];
+    if (selectedFrom) { where += ` AND date >= ?`; params.push(selectedFrom); }
+    if (selectedTo) { where += ` AND date <= ?`; params.push(selectedTo); }
+    if (selectedAgent) { where += ` AND username = ?`; params.push(selectedAgent); }
 
-    if (selectedFrom) {
-        query += ` AND date >= ?`;
-        params.push(selectedFrom);
-    }
-    if (selectedTo) {
-        query += ` AND date <= ?`;
-        params.push(selectedTo);
-    }
-    if (selectedAgent) {
-        query += ` AND username = ?`;
-        params.push(selectedAgent);
-    }
-
-    query += ` ORDER BY id DESC`;
-    
-    db.all(query, params, (err, filteredLinks) => {
-        db.all(`SELECT * FROM users WHERE role = 'agent' ORDER BY full_name`, (err, agents) => {
-            let statsQuery = `SELECT username, full_name, date, COUNT(*) as total_links FROM links WHERE 1=1`;
-            let statsParams = [];
-            if (selectedFrom) { statsQuery += ` AND date >= ?`; statsParams.push(selectedFrom); }
-            if (selectedTo) { statsQuery += ` AND date <= ?`; statsParams.push(selectedTo); }
-            if (selectedAgent) { statsQuery += ` AND username = ?`; statsParams.push(selectedAgent); }
-            statsQuery += ` GROUP BY username, date ORDER BY date DESC, total_links DESC`;
-            db.all(statsQuery, statsParams, (err, dailyStats) => {
-                db.get(`SELECT value FROM meta WHERE key = 'schedule_range'`, (err, metaRow) => {
-                    db.all(`SELECT username, full_name, email, role FROM users WHERE role IN ('owner', 'manager') ORDER BY full_name`, (err, managers) => {
-                        db.get(`SELECT value FROM meta WHERE key = ?`, [`recovery_code_${loggedUser}`], (err, rcRow) => {
-                            db.get(`SELECT value FROM meta WHERE key = 'recovery_code'`, (err, legacyRow) => {
-                                const recoveryOnce = req.signedCookies ? req.signedCookies.recovery_once : null;
-                                if (recoveryOnce) res.clearCookie('recovery_once', { path: '/' });
-                                const recoveryCode = recoveryOnce || null;
-                                const recoveryCodeSet = !!((rcRow && rcRow.value) || (loggedRole === 'owner' && legacyRow && legacyRow.value));
-                                // Week tabs for multi-week scheduling: current week onward.
-                                // ?week=YYYY-MM-DD selects the week being edited (defaults to current).
-                                const selectedWeek = (/^\d{4}-\d{2}-\d{2}$/.test(req.query.week || '')) ? req.query.week : getWeekStart(new Date());
-                                const curWeek = getWeekStart(new Date());
-                                db.all(`SELECT DISTINCT week_start FROM schedules WHERE week_start >= ? ORDER BY week_start`, [curWeek], (err, weekRows) => {
-                                    const weeks = (weekRows || []).map(r => ({ week_start: r.week_start, label: formatWeekLabel(r.week_start), isCurrent: r.week_start === curWeek }));
-                                    if (!weeks.some(w => w.week_start === selectedWeek)) {
-                                        weeks.unshift({ week_start: selectedWeek, label: formatWeekLabel(selectedWeek), isCurrent: selectedWeek === curWeek });
-                                        weeks.sort((a, b) => a.week_start < b.week_start ? -1 : 1);
-                                    }
-                                    db.all(`SELECT username, mon, tue, wed, thu, fri, sat, sun FROM schedules WHERE week_start = ?`, [selectedWeek], (err, schedRows) => {
-                                        const weekSchedules = {};
-                                        (schedRows || []).forEach(r => { weekSchedules[r.username] = r; });
-                                        // Fall back to the users row for agents with no row this week yet.
-                                        (agents || []).forEach(a => {
-                                            if (!weekSchedules[a.username]) {
-                                                weekSchedules[a.username] = { mon: a.mon, tue: a.tue, wed: a.wed, thu: a.thu, fri: a.fri, sat: a.sat, sun: a.sun };
+    db.get(`SELECT COUNT(*) AS c, (SELECT COALESCE(MAX(id),0) FROM links) AS maxId FROM links${where}`, params, (err, countRow) => {
+        const filteredTotal = countRow ? countRow.c : 0;
+        const maxLinkId = countRow ? countRow.maxId : 0;
+        const totalPages = Math.max(1, Math.ceil(filteredTotal / pageSize));
+        const safePage = Math.min(page, totalPages);
+        const offset = (safePage - 1) * pageSize;
+        db.all(`SELECT * FROM links${where} ORDER BY id DESC LIMIT ? OFFSET ?`, [...params, pageSize, offset], (err, filteredLinks) => {
+            db.all(`SELECT * FROM users WHERE role = 'agent' AND COALESCE(active,1) = 1 ORDER BY full_name`, (err, agents) => {
+                db.all(`SELECT * FROM users WHERE role = 'agent' ORDER BY COALESCE(active,1) DESC, full_name`, (err, allAgents) => {
+                    let statsQuery = `SELECT username, full_name, date, COUNT(*) as total_links FROM links WHERE 1=1`;
+                    let statsParams = [];
+                    if (selectedFrom) { statsQuery += ` AND date >= ?`; statsParams.push(selectedFrom); }
+                    if (selectedTo) { statsQuery += ` AND date <= ?`; statsParams.push(selectedTo); }
+                    if (selectedAgent) { statsQuery += ` AND username = ?`; statsParams.push(selectedAgent); }
+                    statsQuery += ` GROUP BY username, date ORDER BY date DESC, total_links DESC`;
+                    db.all(statsQuery, statsParams, (err, dailyStats) => {
+                        db.all(`SELECT username, full_name, email, role FROM users WHERE role IN ('owner', 'manager') AND COALESCE(active,1) = 1 ORDER BY full_name`, (err, managers) => {
+                            db.all(`SELECT username, full_name, email, role FROM users WHERE role = 'manager' AND COALESCE(active,1) = 0 ORDER BY full_name`, (err, inactiveManagers) => {
+                                db.get(`SELECT value FROM meta WHERE key = ?`, [`recovery_code_${loggedUser}`], (err, rcRow) => {
+                                    db.get(`SELECT value FROM meta WHERE key = 'recovery_code'`, (err, legacyRow) => {
+                                        const recoveryOnce = req.signedCookies ? req.signedCookies.recovery_once : null;
+                                        if (recoveryOnce) res.clearCookie('recovery_once', { path: '/' });
+                                        const recoveryCode = recoveryOnce || null;
+                                        const recoveryCodeSet = !!((rcRow && rcRow.value) || (loggedRole === 'owner' && legacyRow && legacyRow.value));
+                                        const selectedWeek = normalizeWeekStartStr(req.query.week || '');
+                                        const curWeek = getWeekStart(new Date());
+                                        db.all(`SELECT DISTINCT week_start FROM schedules WHERE week_start >= ? ORDER BY week_start`, [curWeek], (err, weekRows) => {
+                                            const weeks = (weekRows || []).map(r => ({ week_start: r.week_start, label: formatWeekLabel(r.week_start), isCurrent: r.week_start === curWeek }));
+                                            if (!weeks.some(w => w.week_start === selectedWeek)) {
+                                                weeks.unshift({ week_start: selectedWeek, label: formatWeekLabel(selectedWeek), isCurrent: selectedWeek === curWeek });
+                                                weeks.sort((a, b) => a.week_start < b.week_start ? -1 : 1);
                                             }
+                                            db.all(`SELECT username, mon, tue, wed, thu, fri, sat, sun FROM schedules WHERE week_start = ?`, [selectedWeek], (err, schedRows) => {
+                                                const weekSchedules = {};
+                                                (schedRows || []).forEach(r => { weekSchedules[r.username] = r; });
+                                                (agents || []).forEach(a => {
+                                                    if (!weekSchedules[a.username]) {
+                                                        weekSchedules[a.username] = { mon: a.mon, tue: a.tue, wed: a.wed, thu: a.thu, fri: a.fri, sat: a.sat, sun: a.sun };
+                                                    }
+                                                });
+                                                getLiveBreaks((liveBreaks) => {
+                                                    db.all(`SELECT username, full_name, COUNT(*) AS breaks_taken, COALESCE(SUM(elapsed_min),0) AS minutes_used, COALESCE(SUM(exceeded_min),0) AS minutes_over
+                                                            FROM break_log WHERE day = ? GROUP BY username ORDER BY minutes_used DESC`, [getShiftDate()], (err, breakToday) => {
+                                                        db.all(`SELECT * FROM audit_log ORDER BY id DESC LIMIT 30`, (err, auditRowsRaw) => {
+                                                            const auditRows = (auditRowsRaw || []).map(r => ({
+                                                                ...r,
+                                                                timeStr: new Date(r.created_at).toLocaleString('en-GB', { timeZone: 'Asia/Karachi', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }),
+                                                                detailsStr: r.details || ''
+                                                            }));
+                                                            res.render('manager', {
+                                                                links: filteredLinks || [],
+                                                                filteredTotal,
+                                                                maxLinkId,
+                                                                page: safePage,
+                                                                pageSize,
+                                                                totalPages,
+                                                                agents: agents || [],
+                                                                filterAgents: allAgents || [],
+                                                                inactiveAgents: (allAgents || []).filter(a => a.active === 0),
+                                                                managers: managers || [],
+                                                                inactiveManagers: inactiveManagers || [],
+                                                                auditRows,
+                                                                recoveryCode,
+                                                                recoveryCodeSet,
+                                                                dailyStats: dailyStats || [],
+                                                                scheduleRange: formatWeekLabel(curWeek),
+                                                                selectedFrom,
+                                                                selectedTo,
+                                                                selectedAgent,
+                                                                isOwner,
+                                                                userRole: loggedRole,
+                                                                success: req.query.success || null,
+                                                                error: req.query.error || null,
+                                                                selectedWeek,
+                                                                weeks,
+                                                                weekSchedules,
+                                                                liveBreaks: liveBreaks || [],
+                                                                breakToday: breakToday || []
+                                                            });
+                                                        });
+                                                    });
+                                                });
+                                            });
                                         });
-                                getLiveBreaks((liveBreaks) => {
-                                    db.all(`SELECT username, full_name, COUNT(*) AS breaks_taken, COALESCE(SUM(elapsed_min),0) AS minutes_used, COALESCE(SUM(exceeded_min),0) AS minutes_over
-                                            FROM break_log WHERE day = ? GROUP BY username ORDER BY minutes_used DESC`, [getTodayStr()], (err, breakToday) => {
-                                res.render('manager', {
-                                    links: filteredLinks || [],
-                                    agents: agents || [],
-                                    managers: managers || [],
-                                    recoveryCode: recoveryCode,
-                                    recoveryCodeSet: recoveryCodeSet,
-                                    dailyStats: dailyStats || [],
-                                    scheduleRange: metaRow ? metaRow.value : '',
-                                    selectedFrom: selectedFrom,
-                                    selectedTo: selectedTo,
-                                    selectedAgent: selectedAgent,
-                                    isOwner: isOwner,
-                                    userRole: loggedRole,
-                                    success: req.query.success || null,
-                                    error: req.query.error || null,
-                                    selectedWeek: selectedWeek,
-                                    weeks: weeks,
-                                    weekSchedules: weekSchedules,
-                                    liveBreaks: liveBreaks || [],
-                                    breakToday: breakToday || []
+                                    });
                                 });
-                                    }); // end break today
-                                }); // end live breaks
-                                    }); // end week schedules
-                                }); // end weeks
                             });
                         });
                     });
@@ -1070,9 +1197,9 @@ app.get('/manager', requireManager, (req, res) => {
 
 // Printable team schedule preview for any week (?week=YYYY-MM-DD, Monday).
 app.get('/manager/preview-schedule', requireManager, (req, res) => {
-    const week = (/^\d{4}-\d{2}-\d{2}$/.test(req.query.week || '')) ? req.query.week : getWeekStart(new Date());
+    const week = normalizeWeekStartStr(req.query.week || '');
     const curWeek = getWeekStart(new Date());
-    db.all(`SELECT * FROM users WHERE role = 'agent' ORDER BY full_name`, (err, agents) => {
+    db.all(`SELECT * FROM users WHERE role = 'agent' AND COALESCE(active,1) = 1 ORDER BY full_name`, (err, agents) => {
         db.all(`SELECT username, mon, tue, wed, thu, fri, sat, sun FROM schedules WHERE week_start = ?`, [week], (err, schedRows) => {
             const map = {};
             (schedRows || []).forEach(r => { map[r.username] = r; });
@@ -1109,11 +1236,14 @@ app.get('/api/leaderboard-live', requireLogin, (req, res) => {
 // client fetch only what arrived after its newest row.
 app.get('/api/manager-live', requireManager, (req, res) => {
     const sinceId = parseInt(req.query.since_id || '0', 10) || 0;
-    db.all(`SELECT id, username, full_name, link, date, is_followup FROM links WHERE id > ? ORDER BY id DESC`, [sinceId], (err, rows) => {
+    const liveQuery = sinceId > 0
+        ? `SELECT id, username, full_name, link, date, is_followup FROM links WHERE id > ? ORDER BY id DESC`
+        : `SELECT * FROM (SELECT id, username, full_name, link, date, is_followup FROM links ORDER BY id DESC LIMIT 50) ORDER BY id DESC`;
+    db.all(liveQuery, sinceId > 0 ? [sinceId] : [], (err, rows) => {
         db.get(`SELECT COUNT(*) AS c FROM links`, (err, row) => {
             getLiveBreaks((liveBreaks) => {
                 db.all(`SELECT username, full_name, COUNT(*) AS breaks_taken, COALESCE(SUM(elapsed_min),0) AS minutes_used, COALESCE(SUM(exceeded_min),0) AS minutes_over
-                        FROM break_log WHERE day = ? GROUP BY username ORDER BY minutes_used DESC`, [getTodayStr()], (err, breakToday) => {
+                        FROM break_log WHERE day = ? GROUP BY username ORDER BY minutes_used DESC`, [getShiftDate()], (err, breakToday) => {
                     res.json({ ok: true, total: row ? row.c : 0, links: rows || [], breaksLive: liveBreaks || [], breaksToday: breakToday || [] });
                 });
             });
@@ -1122,16 +1252,21 @@ app.get('/api/manager-live', requireManager, (req, res) => {
 });
 
 app.post('/update-agent-schedule', requireManager, (req, res) => {
-
-    const { username, mon, tue, wed, thu, fri, sat, sun } = req.body;
-
-    db.run(`UPDATE users SET mon = ?, tue = ?, wed = ?, thu = ?, fri = ?, sat = ?, sun = ? WHERE username = ?`,
-        [mon, tue, wed, thu, fri, sat, sun, username], (err) => {
-            if (err) {
-                return res.redirect('/manager?error=' + encodeURIComponent('Failed to update schedule!'));
-            }
-            res.redirect('/manager?success=' + encodeURIComponent(`Schedule successfully updated for ${username}!`));
-        });
+    const username = (req.body.username || '').trim();
+    const validated = validateScheduleDays(req.body);
+    if (!username || validated.error) {
+        return res.redirect('/manager?error=' + encodeURIComponent(validated.error || 'No agent specified.'));
+    }
+    const d = validated.days;
+    db.get(`SELECT username FROM users WHERE username = ? AND role = 'agent' AND COALESCE(active,1) = 1`, [username], (err, row) => {
+        if (err || !row) return res.redirect('/manager?error=' + encodeURIComponent('Agent not found.'));
+        db.run(`UPDATE users SET mon = ?, tue = ?, wed = ?, thu = ?, fri = ?, sat = ?, sun = ? WHERE username = ?`,
+            [d.mon, d.tue, d.wed, d.thu, d.fri, d.sat, d.sun, username], (err) => {
+                if (err) return res.redirect('/manager?error=' + encodeURIComponent('Failed to update schedule!'));
+                logAudit(req, 'schedule.agent_update', 'user', username, { days: d, source: 'legacy' });
+                res.redirect('/manager?success=' + encodeURIComponent(`Schedule successfully updated for ${username}!`));
+            });
+    });
 });
 
 // Save ALL agents' schedules for one week in a single submit (one form -> one
@@ -1139,22 +1274,32 @@ app.post('/update-agent-schedule', requireManager, (req, res) => {
 // When the saved week is the current week, users.mon..sun is refreshed too so
 // the legacy fallback stays in sync.
 app.post('/update-week-schedule', requireManager, (req, res) => {
-    const weekStart = (req.body.week_start || '').trim();
-    const sched = req.body.sched || {};
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(weekStart)) {
+    const rawWeek = (req.body.week_start || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawWeek)) {
         return res.redirect('/manager?error=' + encodeURIComponent('Invalid week selected.'));
     }
-    db.all(`SELECT username FROM users WHERE role = 'agent'`, (err, agentRows) => {
+    const weekStart = normalizeWeekStartStr(rawWeek);
+    const sched = req.body.sched || {};
+    db.all(`SELECT username FROM users WHERE role = 'agent' AND COALESCE(active,1) = 1`, (err, agentRows) => {
         const valid = new Set((agentRows || []).map(r => r.username));
         const usernames = Object.keys(sched).filter(u => valid.has(u));
         if (usernames.length === 0) {
             return res.redirect('/manager?week=' + weekStart);
+        }
+        const normalizedByUser = {};
+        for (const un of usernames) {
+            const validated = validateScheduleDays(sched[un] || {});
+            if (validated.error) {
+                return res.redirect('/manager?week=' + weekStart + '&error=' + encodeURIComponent(`${un}: ${validated.error}`));
+            }
+            normalizedByUser[un] = validated.days;
         }
         const isCurrentWeek = weekStart === getWeekStart(new Date());
         let pending = usernames.length;
         let failed = false;
         const finishOne = () => {
             if (--pending === 0) {
+                if (!failed) logAudit(req, 'schedule.week_update', 'schedule', weekStart, { week: weekStart, agents: usernames });
                 const qs = '/manager?week=' + weekStart + (failed
                     ? '&error=' + encodeURIComponent('Some schedules failed to save.')
                     : '&success=' + encodeURIComponent('Schedules saved for week of ' + formatWeekLabel(weekStart) + '!'));
@@ -1162,8 +1307,8 @@ app.post('/update-week-schedule', requireManager, (req, res) => {
             }
         };
         usernames.forEach((un) => {
-            const days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
-                .map(k => ((sched[un] && sched[un][k]) || '').trim());
+            const d = normalizedByUser[un];
+            const days = [d.mon, d.tue, d.wed, d.thu, d.fri, d.sat, d.sun];
             db.run(`INSERT OR REPLACE INTO schedules (username, week_start, mon, tue, wed, thu, fri, sat, sun)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 [un, weekStart, ...days], (err) => {
@@ -1183,25 +1328,31 @@ app.post('/update-week-schedule', requireManager, (req, res) => {
 // single-agent changes like shift swaps. Body (JSON): username, week, mon..sun.
 app.post('/api/save-agent-schedule', requireManager, (req, res) => {
     const username = (req.body.username || '').trim();
-    const weekStart = (req.body.week || '').trim();
-    if (!username || !/^\d{4}-\d{2}-\d{2}$/.test(weekStart)) {
+    const rawWeek = (req.body.week || '').trim();
+    if (!username || !/^\d{4}-\d{2}-\d{2}$/.test(rawWeek)) {
         return res.status(400).json({ ok: false, error: 'bad input' });
     }
-    db.get(`SELECT username FROM users WHERE username = ? AND role = 'agent'`, [username], (err, row) => {
+    const weekStart = normalizeWeekStartStr(rawWeek);
+    const validated = validateScheduleDays(req.body);
+    if (validated.error) return res.status(400).json({ ok: false, error: validated.error });
+    db.get(`SELECT username FROM users WHERE username = ? AND role = 'agent' AND COALESCE(active,1) = 1`, [username], (err, row) => {
         if (err || !row) return res.status(400).json({ ok: false, error: 'unknown agent' });
-        const days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
-            .map(k => ((req.body[k] || '').toString() || '').trim().slice(0, 100));
-        db.run(`INSERT OR REPLACE INTO schedules (username, week_start, mon, tue, wed, thu, fri, sat, sun)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [username, weekStart, ...days], (err) => {
-                if (err) return res.status(500).json({ ok: false });
-                if (weekStart === getWeekStart(new Date())) {
-                    db.run(`UPDATE users SET mon = ?, tue = ?, wed = ?, thu = ?, fri = ?, sat = ?, sun = ? WHERE username = ?`,
-                        [...days, username], () => res.json({ ok: true }));
-                } else {
-                    res.json({ ok: true });
-                }
-            });
+        const d = validated.days;
+        const days = [d.mon, d.tue, d.wed, d.thu, d.fri, d.sat, d.sun];
+        db.get(`SELECT mon, tue, wed, thu, fri, sat, sun FROM schedules WHERE username = ? AND week_start = ?`, [username, weekStart], (err, before) => {
+            db.run(`INSERT OR REPLACE INTO schedules (username, week_start, mon, tue, wed, thu, fri, sat, sun)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [username, weekStart, ...days], (err) => {
+                    if (err) return res.status(500).json({ ok: false });
+                    logAudit(req, 'schedule.agent_update', 'user', username, { week: weekStart, before: before || null, after: d });
+                    if (weekStart === getWeekStart(new Date())) {
+                        db.run(`UPDATE users SET mon = ?, tue = ?, wed = ?, thu = ?, fri = ?, sat = ?, sun = ? WHERE username = ?`,
+                            [...days, username], () => res.json({ ok: true }));
+                    } else {
+                        res.json({ ok: true });
+                    }
+                });
+        });
     });
 });
 
@@ -1214,7 +1365,7 @@ app.post('/add-schedule-week', requireManager, (req, res) => {
         const latest = (row && row.m && row.m >= curWeek) ? row.m : curWeek;
         const next = addDaysStr(latest, 7);
         db.all(`SELECT username, mon, tue, wed, thu, fri, sat, sun FROM schedules WHERE week_start = ?`, [latest], (err, schedRows) => {
-            db.all(`SELECT username, mon, tue, wed, thu, fri, sat, sun FROM users WHERE role = 'agent'`, (err, agents) => {
+            db.all(`SELECT username, mon, tue, wed, thu, fri, sat, sun FROM users WHERE role = 'agent' AND COALESCE(active,1) = 1`, (err, agents) => {
                 const map = {};
                 (schedRows || []).forEach(r => { map[r.username] = r; });
                 const list = agents || [];
@@ -1226,6 +1377,7 @@ app.post('/add-schedule-week', requireManager, (req, res) => {
                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                         [a.username, next, src.mon, src.tue, src.wed, src.thu, src.fri, src.sat, src.sun], () => {
                             if (--pending === 0) {
+                                logAudit(req, 'schedule.add_week', 'schedule', next, { from: latest, to: next, agents: list.length });
                                 res.redirect('/manager?week=' + next + '&success=' + encodeURIComponent('New week added: ' + formatWeekLabel(next) + ' (copied from previous week).'));
                             }
                         });
@@ -1236,15 +1388,8 @@ app.post('/add-schedule-week', requireManager, (req, res) => {
 });
 
 app.post('/update-schedule-range', requireManager, (req, res) => {
-
-    const { schedule_range } = req.body;
-
-    db.run(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schedule_range', ?)`, [schedule_range], (err) => {
-        if (err) {
-            return res.redirect('/manager?error=' + encodeURIComponent('Failed to update schedule date range!'));
-        }
-        res.redirect('/manager?success=' + encodeURIComponent('Schedule date range successfully updated!'));
-    });
+    logAudit(req, 'schedule.range_deprecated', 'schedule', null, {});
+    res.redirect('/manager?success=' + encodeURIComponent('Schedule label is automatic now — it always shows the current week.'));
 });
 
 
@@ -1291,9 +1436,9 @@ app.post('/add-agent', requireManager, (req, res) => {
     }
 
     ensureEmailColumn(() => {
-        db.get(`SELECT id FROM users WHERE email = ?`, [email], (err, existing) => {
+        db.get(`SELECT id, username, active FROM users WHERE email = ?`, [email], (err, existing) => {
             if (existing) {
-                return res.redirect('/manager?error=' + encodeURIComponent('This email is already registered to another agent.'));
+                return res.redirect('/manager?error=' + encodeURIComponent(existing.active === 0 ? 'This email belongs to an inactive account. Reactivate it instead.' : 'This email is already registered to another agent.'));
             }
 
             let base = email.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -1312,6 +1457,7 @@ app.post('/add-agent', requireManager, (req, res) => {
                     db.run(`INSERT OR IGNORE INTO schedules (username, week_start, mon, tue, wed, thu, fri, sat, sun)
                             VALUES (?, ?, 'OFF', 'OFF', 'OFF', 'OFF', 'OFF', 'OFF', 'OFF')`,
                         [username, getWeekStart(new Date())], () => {
+                            logAudit(req, 'user.create', 'user', username, { role: 'agent', email });
                             res.redirect('/manager?success=' + encodeURIComponent(`Agent "${name}" added! Login username: ${username}`));
                         });
                 });
@@ -1341,9 +1487,9 @@ app.post('/add-manager', requireOwner, (req, res) => {
     }
 
     ensureEmailColumn(() => {
-        db.get(`SELECT id FROM users WHERE email = ?`, [email], (err, existing) => {
+        db.get(`SELECT id, username, active FROM users WHERE email = ?`, [email], (err, existing) => {
             if (existing) {
-                return res.redirect('/manager?error=' + encodeURIComponent('This email is already registered.'));
+                return res.redirect('/manager?error=' + encodeURIComponent(existing.active === 0 ? 'This email belongs to an inactive account. Reactivate it instead.' : 'This email is already registered.'));
             }
 
             let base = email.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -1358,6 +1504,7 @@ app.post('/add-manager', requireOwner, (req, res) => {
                         if (err) {
                             return res.redirect('/manager?error=' + encodeURIComponent('Could not add manager. Please try again.'));
                         }
+                        logAudit(req, 'user.create', 'user', username, { role: 'manager', email });
                         res.redirect('/manager?success=' + encodeURIComponent(`Manager "${name}" added! Login username: ${username}`));
                     });
             }, () => {
@@ -1376,19 +1523,20 @@ app.post('/delete-manager', requireOwner, (req, res) => {
         return res.redirect('/manager?error=' + encodeURIComponent('No manager specified.'));
     }
     if (username === loggedUser) {
-        return res.redirect('/manager?error=' + encodeURIComponent('You cannot delete your own account.'));
+        return res.redirect('/manager?error=' + encodeURIComponent('You cannot deactivate your own account.'));
     }
 
     db.get(`SELECT * FROM users WHERE username = ?`, [username], (err, target) => {
-        if (err || !target || target.role !== 'manager') {
+        if (err || !target || target.role !== 'manager' || target.active === 0) {
             return res.redirect('/manager?error=' + encodeURIComponent('Manager not found.'));
         }
-        db.run(`DELETE FROM users WHERE username = ?`, [username], (err) => {
+        db.run(`UPDATE users SET active = 0, deleted_at = ?, deleted_by = ?, session_version = COALESCE(session_version,0) + 1 WHERE username = ?`, [Date.now(), loggedUser, username], (err) => {
             if (err) {
-                return res.redirect('/manager?error=' + encodeURIComponent('Could not delete manager.'));
+                return res.redirect('/manager?error=' + encodeURIComponent('Could not deactivate manager.'));
             }
             db.run(`DELETE FROM meta WHERE key = ?`, [`recovery_code_${username}`], () => {
-                res.redirect('/manager?success=' + encodeURIComponent(`Manager "${target.full_name}" (${username}) deleted.`));
+                logAudit(req, 'user.deactivate', 'user', username, { role: 'manager' });
+                res.redirect('/manager?success=' + encodeURIComponent(`Manager "${target.full_name}" (${username}) deactivated. History preserved.`));
             });
         });
     });
@@ -1405,6 +1553,7 @@ app.post('/generate-recovery-code', requireLogin, blockAgentOnMobile, (req, res)
         if (err) {
             return res.redirect(back + '?error=' + encodeURIComponent('Could not generate recovery code.'));
         }
+        logAudit(req, 'recovery.generate', 'user', loggedUser, {});
         res.cookie('recovery_once', code, { ...AUTH_COOKIE_OPTS, maxAge: 5 * 60 * 1000 });
         res.redirect(back + '?success=' + encodeURIComponent('New recovery code generated! Copy it now — it is shown only once.'));
     });
@@ -1425,13 +1574,14 @@ app.post('/reset-manager-password', requireOwner, (req, res) => {
     }
 
     db.get(`SELECT * FROM users WHERE username = ?`, [username], (err, target) => {
-        if (err || !target || target.role !== 'manager') {
+        if (err || !target || target.role !== 'manager' || target.active === 0) {
             return res.redirect('/manager?error=' + encodeURIComponent('Manager not found.'));
         }
         db.run(`UPDATE users SET password = ?, session_version = COALESCE(session_version, 0) + 1 WHERE username = ?`, [bcrypt.hashSync(newPassword, 10), username], (err) => {
             if (err) {
                 return res.redirect('/manager?error=' + encodeURIComponent('Could not reset password.'));
             }
+            logAudit(req, 'user.password_reset', 'user', username, { role: 'manager' });
             res.redirect('/manager?success=' + encodeURIComponent(`Password reset for manager "${target.full_name}". Share the new password with them privately.`));
         });
     });
@@ -1464,7 +1614,7 @@ app.post('/forgot-password', (req, res) => {
     }
 
     db.get(`SELECT * FROM users WHERE username = ?`, [username], (err, user) => {
-        if (err || !user) {
+        if (err || !user || user.active === 0) {
             return failCounted('Invalid username or recovery code.');
         }
         db.get(`SELECT value FROM meta WHERE key = ?`, [`recovery_code_${username}`], (err, rcRow) => {
@@ -1488,6 +1638,7 @@ app.post('/forgot-password', (req, res) => {
                     return fail('Could not reset password. Please try again.');
                 }
                 clearAttempts(key);
+                logAudit(req, 'recovery.reset', 'user', username, {});
                 db.run(`DELETE FROM meta WHERE key IN (?, 'recovery_code')`, [`recovery_code_${username}`], () => {
                     res.redirect('/login');
                 });
@@ -1510,18 +1661,50 @@ app.post('/delete-agent', requireManager, (req, res) => {
         if (err || !target) {
             return res.redirect('/manager?error=' + encodeURIComponent('Agent not found.'));
         }
-        if (target.role !== 'agent') {
-            return res.redirect('/manager?error=' + encodeURIComponent('Only agent accounts can be deleted here.'));
+        if (target.role !== 'agent' || target.active === 0) {
+            return res.redirect('/manager?error=' + encodeURIComponent('Only active agent accounts can be deactivated here.'));
         }
-        db.run(`DELETE FROM users WHERE username = ?`, [username], (err) => {
+        const { user: actor } = getAuth(req);
+        db.run(`UPDATE users SET active = 0, deleted_at = ?, deleted_by = ?, session_version = COALESCE(session_version,0) + 1 WHERE username = ?`, [Date.now(), actor, username], (err) => {
             if (err) {
-                return res.redirect('/manager?error=' + encodeURIComponent('Could not delete agent.'));
+                return res.redirect('/manager?error=' + encodeURIComponent('Could not deactivate agent.'));
             }
-            db.run(`DELETE FROM schedules WHERE username = ?`, [username], () => {
-                db.run(`DELETE FROM meta WHERE key = ?`, [`recovery_code_${username}`], () => {
-                    res.redirect('/manager?success=' + encodeURIComponent(`Agent "${target.full_name}" (${username}) deleted.`));
-                });
+            db.run(`DELETE FROM meta WHERE key = ?`, [`recovery_code_${username}`], () => {
+                logAudit(req, 'user.deactivate', 'user', username, { role: 'agent' });
+                res.redirect('/manager?success=' + encodeURIComponent(`Agent "${target.full_name}" (${username}) deactivated. History preserved.`));
             });
+        });
+    });
+});
+
+// --- Reactivate Agent (manager or owner) ---
+app.post('/reactivate-agent', requireManager, (req, res) => {
+    const username = (req.body.username || '').trim();
+    if (!username) return res.redirect('/manager?error=' + encodeURIComponent('No agent specified.'));
+    db.get(`SELECT * FROM users WHERE username = ?`, [username], (err, target) => {
+        if (err || !target || target.role !== 'agent' || target.active !== 0) {
+            return res.redirect('/manager?error=' + encodeURIComponent('Inactive agent not found.'));
+        }
+        db.run(`UPDATE users SET active = 1, deleted_at = NULL, deleted_by = NULL, session_version = COALESCE(session_version,0) + 1 WHERE username = ?`, [username], (err) => {
+            if (err) return res.redirect('/manager?error=' + encodeURIComponent('Could not reactivate agent.'));
+            logAudit(req, 'user.reactivate', 'user', username, { role: 'agent' });
+            res.redirect('/manager?success=' + encodeURIComponent(`Agent "${target.full_name}" (${username}) reactivated.`));
+        });
+    });
+});
+
+// --- Reactivate Manager (owner only) ---
+app.post('/reactivate-manager', requireOwner, (req, res) => {
+    const username = (req.body.username || '').trim();
+    if (!username) return res.redirect('/manager?error=' + encodeURIComponent('No manager specified.'));
+    db.get(`SELECT * FROM users WHERE username = ?`, [username], (err, target) => {
+        if (err || !target || target.role !== 'manager' || target.active !== 0) {
+            return res.redirect('/manager?error=' + encodeURIComponent('Inactive manager not found.'));
+        }
+        db.run(`UPDATE users SET active = 1, deleted_at = NULL, deleted_by = NULL, session_version = COALESCE(session_version,0) + 1 WHERE username = ?`, [username], (err) => {
+            if (err) return res.redirect('/manager?error=' + encodeURIComponent('Could not reactivate manager.'));
+            logAudit(req, 'user.reactivate', 'user', username, { role: 'manager' });
+            res.redirect('/manager?success=' + encodeURIComponent(`Manager "${target.full_name}" (${username}) reactivated.`));
         });
     });
 });
@@ -1545,13 +1728,14 @@ app.post('/reset-agent-password', requireManager, (req, res) => {
         if (err || !target) {
             return res.redirect('/manager?error=' + encodeURIComponent('Agent not found.'));
         }
-        if (target.role !== 'agent') {
-            return res.redirect('/manager?error=' + encodeURIComponent('Only agent passwords can be reset here.'));
+        if (target.role !== 'agent' || target.active === 0) {
+            return res.redirect('/manager?error=' + encodeURIComponent('Only active agent passwords can be reset here.'));
         }
         db.run(`UPDATE users SET password = ?, session_version = COALESCE(session_version, 0) + 1 WHERE username = ?`, [bcrypt.hashSync(newPassword, 10), username], (err) => {
             if (err) {
                 return res.redirect('/manager?error=' + encodeURIComponent('Could not reset password.'));
             }
+            logAudit(req, 'user.password_reset', 'user', username, { role: 'agent' });
             res.redirect('/manager?success=' + encodeURIComponent(`Password reset for "${target.full_name}". Share the new password with them.`));
         });
     });
@@ -1590,6 +1774,7 @@ app.post('/change-password', requireLogin, blockAgentOnMobile, (req, res) => {
             if (err) {
                 return res.redirect(back + '?error=' + encodeURIComponent('Could not change password.'));
             }
+            logAudit(req, 'user.password_change', 'user', loggedUser, {});
             setAuthCookies(res, { username: user.username, role: user.role, session_version: (user.session_version || 0) + 1 });
             res.redirect(back + '?success=' + encodeURIComponent('Password changed successfully.'));
         });

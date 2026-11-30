@@ -65,7 +65,7 @@
                     <svg class="w-5 h-5 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
                 </div>
                 <div>
-                    <div id="linksInViewCount" class="text-2xl font-bold text-white"><%= links.length %></div>
+                    <div id="linksInViewCount" class="text-2xl font-bold text-white"><%= filteredTotal %></div>
                     <div class="text-xs text-slate-500">Links in View</div>
                 </div>
             </div>
@@ -121,13 +121,11 @@
             </div>
         </div>
 
-        <!-- Set Schedule Date Range Section -->
+        <!-- Active Schedule (automatic current-week label) -->
         <div class="bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg">
-            <h2 class="text-lg font-semibold mb-4 text-indigo-300">Set Active Schedule Date Range (For Slack/WhatsApp Previews)</h2>
-            <form action="/update-schedule-range" method="POST" class="flex flex-col sm:flex-row gap-3"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
-                <input type="text" name="schedule_range" value="<%= scheduleRange %>" placeholder="e.g. Mon 28 Sep 2026 - Sun 04 Oct 2026" required class="flex-1 bg-slate-900 border border-slate-750 rounded p-2 text-white focus:outline-none focus:border-indigo-500">
-                <button type="submit" class="bg-indigo-600 hover:bg-indigo-500 px-6 py-2 rounded font-semibold transition">Update Range</button>
-            </form>
+            <h2 class="text-lg font-semibold mb-1 text-indigo-300">Active Schedule</h2>
+            <p class="text-sm text-slate-300"><%= scheduleRange %></p>
+            <p class="text-xs text-slate-500 mt-1">Automatic current-week label — always matches the live schedule week.</p>
         </div>
 
         <% if (isOwner) { %>
@@ -151,7 +149,7 @@
                             <form action="/reset-manager-password" method="POST" class="flex gap-1 items-center" onsubmit="return confirm('Reset password for <%= m.full_name %> (<%= m.username %>)? They will need the new password to log in.');"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                                 <input type="hidden" name="username" value="<%= m.username %>">
                                 <div class="relative">
-                                    <input type="password" name="new_password" required minlength="4" placeholder="New password" class="bg-slate-800 border border-slate-700 rounded pl-2 pr-8 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500 w-28">
+                                    <input type="password" name="new_password" required minlength="8" placeholder="New password" class="bg-slate-800 border border-slate-700 rounded pl-2 pr-8 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500 w-28">
                                     <button type="button" onclick="togglePw(this)" title="Show/hide password" class="absolute inset-y-0 right-0 px-2 text-slate-500 hover:text-slate-200">
                                         <svg class="eye-on w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                                         <svg class="eye-off w-3.5 h-3.5 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="23" x2="23" y2="1"/></svg>
@@ -159,15 +157,29 @@
                                 </div>
                                 <button type="submit" class="bg-amber-600/20 hover:bg-amber-600/40 text-amber-300 px-2.5 py-1.5 rounded text-xs font-semibold transition">Reset</button>
                             </form>
-                            <form action="/delete-manager" method="POST" onsubmit="return confirm('Remove manager <%= m.full_name %> (<%= m.username %>)? They will lose access immediately.');"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                            <form action="/delete-manager" method="POST" onsubmit="return confirm('Deactivate manager <%= m.full_name %> (<%= m.username %>)? They will lose access immediately. History is preserved and they can be reactivated.');"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                                 <input type="hidden" name="username" value="<%= m.username %>">
-                                <button type="submit" class="bg-red-600/20 hover:bg-red-600/40 text-red-300 px-3 py-1.5 rounded text-xs font-semibold transition">Remove</button>
+                                <button type="submit" class="bg-red-600/20 hover:bg-red-600/40 text-red-300 px-3 py-1.5 rounded text-xs font-semibold transition">Deactivate</button>
                             </form>
                             <% } %>
                         </div>
                     </div>
                 <% }) %>
             </div>
+            <% if (inactiveManagers && inactiveManagers.length) { %>
+            <h3 class="text-sm font-semibold text-slate-400 mt-5 mb-2">Inactive Managers</h3>
+            <div class="space-y-2">
+                <% inactiveManagers.forEach(m => { %>
+                    <div class="flex flex-wrap justify-between items-center gap-2 bg-slate-900 p-2 sm:p-3 rounded-lg border border-slate-750 opacity-80">
+                        <div class="text-sm font-bold text-slate-300"><%= m.full_name %> <span class="text-slate-500 font-normal text-xs">@<%= m.username %></span></div>
+                        <form action="/reactivate-manager" method="POST"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                            <input type="hidden" name="username" value="<%= m.username %>">
+                            <button type="submit" class="bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-300 px-3 py-1.5 rounded text-xs font-semibold transition">Reactivate</button>
+                        </form>
+                    </div>
+                <% }) %>
+            </div>
+            <% } %>
         </div>
 
         <!-- Database Backup (Owner only) -->
@@ -255,7 +267,7 @@
                         <form action="/reset-agent-password" method="POST" class="flex gap-2 items-end" onsubmit="return confirm('Reset password for <%= agent.full_name %>? The agent will need the new password to log in.');"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                             <input type="hidden" name="username" value="<%= agent.username %>">
                             <div class="relative">
-                                <input type="password" name="new_password" required minlength="4" placeholder="New password" class="bg-slate-800 border border-slate-700 rounded pl-2 pr-8 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500">
+                                <input type="password" name="new_password" required minlength="8" placeholder="New password" class="bg-slate-800 border border-slate-700 rounded pl-2 pr-8 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500">
                                 <button type="button" onclick="togglePw(this)" title="Show/hide password" class="absolute inset-y-0 right-0 px-2 text-slate-500 hover:text-slate-200">
                                     <svg class="eye-on w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                                     <svg class="eye-off w-3.5 h-3.5 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="23" x2="23" y2="1"/></svg>
@@ -263,9 +275,9 @@
                             </div>
                             <button type="submit" class="bg-amber-600 hover:bg-amber-500 px-3 py-1.5 rounded text-xs font-semibold transition">Reset Password</button>
                         </form>
-                        <form action="/delete-agent" method="POST" onsubmit="return confirm('Delete agent <%= agent.full_name %> (<%= agent.username %>)? Their login will stop working immediately. This cannot be undone.');"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                        <form action="/delete-agent" method="POST" onsubmit="return confirm('Deactivate agent <%= agent.full_name %> (<%= agent.username %>)? Their login will stop working immediately. History is preserved and they can be reactivated.');"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                             <input type="hidden" name="username" value="<%= agent.username %>">
-                            <button type="submit" class="bg-red-600 hover:bg-red-500 px-3 py-1.5 rounded text-xs font-semibold transition">Delete Agent</button>
+                            <button type="submit" class="bg-red-600 hover:bg-red-500 px-3 py-1.5 rounded text-xs font-semibold transition">Deactivate Agent</button>
                         </form>
                     
                     </div>
@@ -281,6 +293,25 @@
             <button form="weekScheduleForm" type="submit" class="mt-4 w-full bg-indigo-600 hover:bg-indigo-500 px-6 py-2.5 rounded font-semibold transition">Save All Schedules &mdash; <%= selWeek ? selWeek.label : selectedWeek %></button>
         </div>
 
+        <% if (inactiveAgents && inactiveAgents.length) { %>
+        <!-- Inactive Agents -->
+        <div class="bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg">
+            <h2 class="text-lg font-semibold mb-1 text-indigo-300">Inactive Agents</h2>
+            <p class="text-xs text-slate-500 mb-4">Deactivated agents cannot log in, but their links, breaks and reports history are preserved.</p>
+            <div class="space-y-2 max-h-64 overflow-y-auto pr-1">
+                <% inactiveAgents.forEach(agent => { %>
+                    <div class="flex flex-wrap justify-between items-center gap-2 bg-slate-900 p-2 sm:p-3 rounded-lg border border-slate-750 opacity-80">
+                        <div class="text-sm font-bold text-slate-300"><%= agent.full_name %> <span class="text-slate-500 font-normal text-xs">@<%= agent.username %></span></div>
+                        <form action="/reactivate-agent" method="POST"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                            <input type="hidden" name="username" value="<%= agent.username %>">
+                            <button type="submit" class="bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 rounded text-xs font-semibold transition">Reactivate</button>
+                        </form>
+                    </div>
+                <% }) %>
+            </div>
+        </div>
+        <% } %>
+
         <!-- Filtered Links Table -->
         <div class="bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg">
             <h2 class="text-lg font-semibold mb-4 text-indigo-300">Submitted Links Result <span id="liveDot" class="ml-2 inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-600/20 text-emerald-300 align-middle"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>Live</span></h2>
@@ -293,7 +324,7 @@
                             <th class="p-2 sm:p-3">Date (Shift)</th>
                         </tr>
                     </thead>
-                    <tbody id="submittedLinksBody" data-max-id="<%= links.length ? links[0].id : 0 %>">
+                    <tbody id="submittedLinksBody" data-max-id="<%= maxLinkId %>">
                         <% if (links.length === 0) { %>
                             <tr><td colspan="3" class="p-4 text-center text-slate-500">No records found for selected filter.</td></tr>
                         <% } else { %>
@@ -307,6 +338,22 @@
                         <% } %>
                     </tbody>
                 </table>
+            </div>
+            <%
+                const pageUrl = (p) => {
+                    const q = [];
+                    if (selectedAgent) q.push('agent=' + encodeURIComponent(selectedAgent));
+                    if (selectedFrom) q.push('from=' + selectedFrom);
+                    if (selectedTo) q.push('to=' + selectedTo);
+                    q.push('page=' + p);
+                    return '/manager?' + q.join('&');
+                };
+            %>
+            <div class="flex flex-wrap items-center gap-2 mt-4">
+                <span class="text-xs text-slate-400">Showing <%= filteredTotal === 0 ? 0 : (page - 1) * pageSize + 1 %>–<%= Math.min(page * pageSize, filteredTotal) %> of <%= filteredTotal %> · Page <%= page %> of <%= totalPages %></span>
+                <span class="flex-1"></span>
+                <% if (page > 1) { %><a href="<%= pageUrl(page - 1) %>" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition">&lsaquo; Prev</a><% } %>
+                <% if (page < totalPages) { %><a href="<%= pageUrl(page + 1) %>" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition">Next &rsaquo;</a><% } %>
             </div>
         </div>
 
@@ -336,6 +383,29 @@
                         <% } %>
                     </tbody>
                 </table>
+            </div>
+        </div>
+
+        <!-- Recent Activity (audit log) -->
+        <div class="bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg">
+            <h2 class="text-lg font-semibold mb-1 text-indigo-300">Recent Activity</h2>
+            <p class="text-xs text-slate-500 mb-4">Latest recorded actions — who did what, and when.</p>
+            <div class="space-y-2 max-h-80 overflow-y-auto pr-1">
+                <% if (!auditRows || auditRows.length === 0) { %>
+                    <p class="text-sm text-slate-500">No activity recorded yet.</p>
+                <% } else { %>
+                    <% auditRows.forEach(r => { %>
+                        <div class="bg-slate-900 p-2 sm:p-3 rounded-lg border border-slate-750 text-xs">
+                            <div class="flex flex-wrap gap-x-2 gap-y-1 items-baseline">
+                                <span class="text-slate-500"><%= r.timeStr %></span>
+                                <span class="font-bold text-slate-200"><%= r.actor_username || 'system' %></span>
+                                <span class="text-indigo-300 font-semibold"><%= r.action %></span>
+                                <% if (r.target_id) { %><span class="text-slate-400"><%= r.target_type || '' %>: <%= r.target_id %></span><% } %>
+                            </div>
+                            <% if (r.detailsStr && r.detailsStr !== '{}') { %><div class="text-slate-500 mt-1 truncate"><%= r.detailsStr %></div><% } %>
+                        </div>
+                    <% }) %>
+                <% } %>
             </div>
         </div>
     </div>
@@ -370,8 +440,8 @@
                     <label class="block text-sm text-slate-400 mb-1">Select Agent</label>
                     <select name="agent" class="w-full bg-slate-900 border border-slate-750 rounded p-2 text-white focus:outline-none focus:border-indigo-500">
                         <option value="">All Agents</option>
-                        <% agents.forEach(agent => { %>
-                            <option value="<%= agent.username %>" <%= selectedAgent === agent.username ? 'selected' : '' %>><%= agent.full_name %></option>
+                        <% filterAgents.forEach(agent => { %>
+                            <option value="<%= agent.username %>" <%= selectedAgent === agent.username ? 'selected' : '' %>><%= agent.full_name %><%= agent.active === 0 ? ' (inactive)' : '' %></option>
                         <% }) %>
                     </select>
                 </div>
@@ -405,7 +475,7 @@
                 <div>
                     <label class="block text-sm text-slate-400 mb-1">Password</label>
                     <div class="relative">
-                        <input type="password" name="password" required minlength="4" placeholder="Min. 4 characters" class="w-full bg-slate-900 border border-slate-700 rounded p-2 pr-10 text-white focus:outline-none focus:border-indigo-500">
+                        <input type="password" name="password" required minlength="8" placeholder="Min. 8 characters" class="w-full bg-slate-900 border border-slate-700 rounded p-2 pr-10 text-white focus:outline-none focus:border-indigo-500">
                         <button type="button" onclick="togglePw(this)" title="Show/hide password" class="absolute inset-y-0 right-0 px-3 text-slate-500 hover:text-slate-200">
                             <svg class="eye-on w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                             <svg class="eye-off w-4 h-4 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="23" x2="23" y2="1"/></svg>
@@ -440,7 +510,7 @@
                 <div>
                     <label class="block text-sm text-slate-400 mb-1">Password</label>
                     <div class="relative">
-                        <input type="password" name="password" required minlength="4" placeholder="Min. 4 characters" class="w-full bg-slate-900 border border-slate-700 rounded p-2 pr-10 text-white focus:outline-none focus:border-indigo-500">
+                        <input type="password" name="password" required minlength="8" placeholder="Min. 8 characters" class="w-full bg-slate-900 border border-slate-700 rounded p-2 pr-10 text-white focus:outline-none focus:border-indigo-500">
                         <button type="button" onclick="togglePw(this)" title="Show/hide password" class="absolute inset-y-0 right-0 px-3 text-slate-500 hover:text-slate-200">
                             <svg class="eye-on w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                             <svg class="eye-off w-4 h-4 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="23" x2="23" y2="1"/></svg>
@@ -477,7 +547,7 @@
                 <div>
                     <label class="block text-sm text-slate-400 mb-1">New Password</label>
                     <div class="relative">
-                        <input type="password" name="new_password" required minlength="4" class="w-full bg-slate-900 border border-slate-700 rounded p-2 pr-10 text-white focus:outline-none focus:border-indigo-500">
+                        <input type="password" name="new_password" required minlength="8" class="w-full bg-slate-900 border border-slate-700 rounded p-2 pr-10 text-white focus:outline-none focus:border-indigo-500">
                         <button type="button" onclick="togglePw(this)" title="Show/hide password" class="absolute inset-y-0 right-0 px-3 text-slate-500 hover:text-slate-200">
                             <svg class="eye-on w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                             <svg class="eye-off w-4 h-4 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="23" x2="23" y2="1"/></svg>
@@ -487,7 +557,7 @@
                 <div>
                     <label class="block text-sm text-slate-400 mb-1">Confirm New Password</label>
                     <div class="relative">
-                        <input type="password" name="confirm_password" required minlength="4" class="w-full bg-slate-900 border border-slate-700 rounded p-2 pr-10 text-white focus:outline-none focus:border-indigo-500">
+                        <input type="password" name="confirm_password" required minlength="8" class="w-full bg-slate-900 border border-slate-700 rounded p-2 pr-10 text-white focus:outline-none focus:border-indigo-500">
                         <button type="button" onclick="togglePw(this)" title="Show/hide password" class="absolute inset-y-0 right-0 px-3 text-slate-500 hover:text-slate-200">
                             <svg class="eye-on w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                             <svg class="eye-off w-4 h-4 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="23" x2="23" y2="1"/></svg>

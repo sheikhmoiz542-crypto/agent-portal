@@ -44,7 +44,7 @@
                     <tbody>
                         <% rows.forEach(r => { %>
                         <tr class="border-b border-slate-700/50">
-                            <td class="p-3 font-semibold text-slate-100"><%= r.full_name %></td>
+                            <td class="p-3 font-semibold text-slate-100"><%= r.full_name %><% if (r.active === 0) { %> <span class="ml-1 text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-600/30 text-slate-300 align-middle">Inactive</span><% } %></td>
                             <td class="p-3 font-bold text-emerald-300"><%= r.links %></td>
                             <td class="p-3 font-bold text-amber-300"><%= r.followups %></td>
                             <td class="p-3 font-bold text-indigo-300"><%= r.total %></td>
