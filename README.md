@@ -50,10 +50,10 @@ pre-deploy DB backup only if a migration must be undone.
 
 ## Backups
 
-`scripts/backup-db.sh` makes a verified SQLite backup (backup API +
-integrity check) in `~/shift-desk-backups`, keeping 30 days. The systemd
-timer in `deploy/` runs it daily at 21:30 UTC (02:30 PKT). The Owner-only
-`/backup` download also uses the SQLite backup API, so it is WAL-safe.
+Backup is the simple Owner-only download: on the manager page, the
+**Download Database Backup** button downloads a dated `.db` copy in one
+click. The server checkpoints WAL first so the downloaded file is complete.
+`scripts/backup-db.sh` remains available for manual server-side copies.
 
 Restore: stop `shift-desk`, replace `database.db` with the backup file
 (remove any `database.db-wal`/`database.db-shm`), start the service, and

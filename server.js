@@ -848,17 +848,11 @@ app.post('/toggle-break/:username', blockAgentOnMobile, (req, res) => {
 // Streams the live SQLite file; the downloader gets a dated .db copy.
 app.get('/backup', requireOwner, (req, res) => {
     const stamp = new Date().toISOString().slice(0, 10);
-    const tmpPath = path.join(require('os').tmpdir(), `shift-desk-backup-${Date.now()}.db`);
-    const backupDb = new sqlite3.Database(tmpPath, (openErr) => {
-        if (openErr) return res.status(500).send('Backup download failed.');
-        db.backup(backupDb, (backupErr) => {
-            backupDb.close(() => {
-                if (backupErr) {
-                    fs.unlink(tmpPath, () => {});
-                    return res.status(500).send('Backup download failed.');
-                }
-                res.download(tmpPath, `shift-desk-backup-${stamp}.db`, () => fs.unlink(tmpPath, () => {}));
-            });
+    // Simple one-click owner backup: flush WAL into the main file, then
+    // download it directly (the long-standing behaviour).
+    db.run(`PRAGMA wal_checkpoint(TRUNCATE)`, () => {
+        res.download(DB_PATH, `shift-desk-backup-${stamp}.db`, (err) => {
+            if (err && !res.headersSent) res.status(500).send('Backup download failed.');
         });
     });
 });
