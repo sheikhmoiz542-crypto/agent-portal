@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Shift Desk database backup (02:30 PKT)
+
+[Timer]
+OnCalendar=*-*-* 21:30:00 UTC
+Persistent=true
+Unit=shift-desk-backup.service
+
+[Install]
+WantedBy=timers.target
