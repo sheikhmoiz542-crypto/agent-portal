@@ -18,7 +18,7 @@
             <p class="text-xs text-slate-500 mt-0.5">Welcome, <%= fullName %></p>
         </div>
         <div class="flex gap-2">
-            <a href="/agent/<%= username %>" class="bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded text-sm font-semibold transition">&larr; Back to Agent Portal</a>
+            <a href="<%= typeof backHref !== 'undefined' && backHref ? backHref : ('/agent/' + username) %>" class="bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded text-sm font-semibold transition">&larr; <%= typeof backLabel !== 'undefined' && backLabel ? backLabel : 'Back to Agent Portal' %></a>
             <button type="button" data-theme-toggle class="theme-toggle bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded text-sm font-semibold transition"></button>
             <form action="/logout" method="POST" class="inline"><input type="hidden" name="_csrf" value="<%= csrfToken %>"><button type="submit" class="bg-red-600 hover:bg-red-500 px-4 py-2 rounded text-sm font-semibold transition">Logout</button></form>
         </div>
@@ -64,7 +64,7 @@
             <% } else { %>
             <p class="text-sm text-slate-400">No links were logged in the previous shift.</p>
             <% } %>
-            <a href="/agent/<%= username %>" class="inline-block mt-6 bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 rounded font-semibold text-sm transition">&larr; Back to Agent Portal</a>
+            <a href="<%= typeof backHref !== 'undefined' && backHref ? backHref : ('/agent/' + username) %>" class="inline-block mt-6 bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 rounded font-semibold text-sm transition">&larr; <%= typeof backLabel !== 'undefined' && backLabel ? backLabel : 'Back to Agent Portal' %></a>
         </div>
     </div>
 </body>

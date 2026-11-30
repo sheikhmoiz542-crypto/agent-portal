@@ -608,8 +608,9 @@ app.get('/agent/:username', blockAgentOnMobile, (req, res) => {
                             recoveryCodeSet: recoveryCodeSet,
                             eod: eod
                         });
-                        // EOD report button (every agent, on their own page): opens the /eod-report page.
-                        renderAgentPage(ownPage ? true : null);
+                        // EOD report button: agents on their own page, plus manager/owner
+                        // when viewing an agent page (owner's order, 2026-11-30).
+                        renderAgentPage(ownPage || loggedRole === 'manager' || loggedRole === 'owner' ? true : null);
                         });
                         }); // end getBreakState
                     });
@@ -621,10 +622,11 @@ app.get('/agent/:username', blockAgentOnMobile, (req, res) => {
     }); // end loadSchedFor
 });
 
-// EOD report page (any agent): previous shift's per-agent submitted / follow-ups / total.
+// EOD report page (agent own view, plus manager/owner agent view): previous
+// shift's per-agent submitted / follow-ups / total.
 app.get('/eod-report', blockAgentOnMobile, (req, res) => {
     const { user: loggedUser, role: loggedRole } = getAuth(req);
-    if (!loggedUser || loggedRole !== 'agent') {
+    if (!loggedUser || !['agent', 'manager', 'owner'].includes(loggedRole)) {
         return res.redirect('/login');
     }
     const eodDate = addDaysStr(getShiftDate(), -1);
@@ -637,7 +639,19 @@ app.get('/eod-report', blockAgentOnMobile, (req, res) => {
         const rows = eodRows || [];
         const team = rows.reduce((t, r) => ({ links: t.links + (r.links || 0), followups: t.followups + (r.followups || 0), total: t.total + (r.total || 0) }), { links: 0, followups: 0, total: 0 });
         db.get(`SELECT full_name FROM users WHERE username = ?`, [loggedUser], (uErr, uRow) => {
-            res.render('eod-report', { username: loggedUser, fullName: uRow ? uRow.full_name : loggedUser, date: eodDate, rows: rows, team: team });
+            const fullName = uRow ? uRow.full_name : loggedUser;
+            if (loggedRole === 'agent') {
+                return res.render('eod-report', { username: loggedUser, fullName, date: eodDate, rows, team, backHref: `/agent/${loggedUser}`, backLabel: 'Back to Agent Portal' });
+            }
+            const requestedAgent = String(req.query.agent || '').trim();
+            if (!requestedAgent) {
+                return res.render('eod-report', { username: loggedUser, fullName, date: eodDate, rows, team, backHref: '/manager', backLabel: 'Back to Manager Portal' });
+            }
+            db.get(`SELECT username FROM users WHERE username = ? AND role = 'agent'`, [requestedAgent], (aErr, aRow) => {
+                const backHref = aRow ? `/agent/${aRow.username}` : '/manager';
+                const backLabel = aRow ? 'Back to Agent Portal' : 'Back to Manager Portal';
+                res.render('eod-report', { username: aRow ? aRow.username : loggedUser, fullName, date: eodDate, rows, team, backHref, backLabel });
+            });
         });
     });
 });

@@ -19,7 +19,7 @@
             <button type="button" data-kebab aria-label="Menu" title="Menu" class="kebab-btn bg-slate-700 hover:bg-slate-600 px-3 py-2 rounded text-sm font-semibold transition"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button>
             <div data-kebab-menu class="hidden absolute right-0 mt-2 w-56 bg-slate-800 border border-slate-700 rounded-xl shadow-xl py-1 z-50">
                 <% if (typeof eod !== 'undefined' && eod) { %>
-                <a href="/eod-report" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition">EOD Report</a>
+                <a href="/eod-report?agent=<%= username %>" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition">EOD Report</a>
                 <% } %>
                 <button type="button" data-theme-toggle class="theme-toggle flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition"></button>
                 <button type="button" onclick="openPwModal()" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition">Change Password</button>
