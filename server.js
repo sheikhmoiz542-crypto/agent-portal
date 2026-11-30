@@ -1513,6 +1513,78 @@ app.post('/forgot-password', (req, res) => {
     });
 });
 
+// --- Temporary secure Owner password reset setup ---
+// Used only when the Owner forgot the password and has no recovery code.
+// SSH sets meta.owner_reset_open_until for a short window; the reset form
+// additionally requires an active manager/owner session plus a signed
+// short-lived cookie from /owner-reset/start. The new password is typed by
+// the user in the browser and is never sent to chat or stored in plain text.
+function getOwnerResetOpenUntil(cb) {
+    db.get(`SELECT value FROM meta WHERE key = 'owner_reset_open_until'`, (err, row) => {
+        const until = row ? Number(row.value || 0) : 0;
+        cb(!err && until > Date.now() ? until : 0);
+    });
+}
+function renderOwnerReset(res, error) {
+    const csrf = res.locals.csrfToken || '';
+    const errHtml = error ? `<p style="color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;padding:10px 12px;border-radius:8px;">${String(error).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))}</p>` : '';
+    res.send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Reset Owner Password - E3 Portal</title></head>
+<body style="font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#eef2f6;color:#0b2239;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:20px;box-sizing:border-box;">
+<main style="background:#fff;max-width:420px;width:100%;border-radius:16px;box-shadow:0 10px 30px rgba(11,34,57,.12);padding:28px;">
+<h1 style="font-size:22px;margin:0 0 8px;">Reset Owner Password</h1>
+<p style="color:#475569;margin:0 0 18px;line-height:1.5;">Set a new password for the Owner account <strong>manager</strong>. This one-time reset closes after the password is changed.</p>
+${errHtml}
+<form method="POST" action="/owner-reset">
+<input type="hidden" name="_csrf" value="${csrf}">
+<label style="display:block;font-weight:600;margin:14px 0 6px;">New password</label>
+<input name="new_password" type="password" autocomplete="new-password" minlength="8" required style="width:100%;box-sizing:border-box;padding:11px 12px;border:1px solid #cbd5e1;border-radius:10px;">
+<label style="display:block;font-weight:600;margin:14px 0 6px;">Confirm new password</label>
+<input name="confirm_password" type="password" autocomplete="new-password" minlength="8" required style="width:100%;box-sizing:border-box;padding:11px 12px;border:1px solid #cbd5e1;border-radius:10px;">
+<button type="submit" style="width:100%;margin-top:20px;background:#2563eb;color:#fff;border:0;border-radius:10px;padding:12px;font-weight:700;cursor:pointer;">Set new password</button>
+</form>
+</main></body></html>`);
+}
+app.get('/owner-reset/start', requireManager, (req, res) => {
+    getOwnerResetOpenUntil((until) => {
+        if (!until) return res.status(404).send('Not found');
+        res.cookie('owner_reset', '1', { ...AUTH_COOKIE_OPTS, maxAge: Math.max(60 * 1000, until - Date.now()) });
+        res.redirect('/owner-reset/form');
+    });
+});
+app.get('/owner-reset/form', requireManager, (req, res) => {
+    if (!req.signedCookies || req.signedCookies.owner_reset !== '1') return res.redirect('/owner-reset/start');
+    getOwnerResetOpenUntil((until) => {
+        if (!until) return res.status(404).send('Not found');
+        renderOwnerReset(res, null);
+    });
+});
+app.post('/owner-reset', requireManager, (req, res) => {
+    const key = attemptKey(req, 'manager-owner-reset');
+    if (isRateLimited(key, 5, 15 * 60 * 1000)) return res.status(429).send('Too many attempts. Please try again later.');
+    if (!req.signedCookies || req.signedCookies.owner_reset !== '1') return res.redirect('/owner-reset/start');
+    getOwnerResetOpenUntil((until) => {
+        if (!until) return res.status(404).send('Not found');
+        const newPassword = req.body.new_password || '';
+        const confirmPassword = req.body.confirm_password || '';
+        const fail = (msg) => { recordAttempt(key); return renderOwnerReset(res, msg); };
+        if (!newPassword || !confirmPassword) return fail('Please fill in all fields.');
+        if (newPassword.length < 8) return fail('New password must be at least 8 characters long.');
+        if (newPassword !== confirmPassword) return fail('New passwords do not match.');
+        db.get(`SELECT username, role, active FROM users WHERE username = 'manager'`, (err, target) => {
+            if (err || !target || target.role !== 'owner' || target.active === 0) return fail('Owner account not found.');
+            db.run(`UPDATE users SET password = ?, session_version = COALESCE(session_version, 0) + 1 WHERE username = 'manager' AND role = 'owner' AND active = 1`, [bcrypt.hashSync(newPassword, 10)], (err) => {
+                if (err) return fail('Could not reset password. Please try again.');
+                clearAttempts(key);
+                logAudit(req, 'owner.password_reset_secure_setup', 'user', 'manager', { method: 'one_time_manager_session' });
+                db.run(`DELETE FROM meta WHERE key = 'owner_reset_open_until'`, () => {
+                    res.clearCookie('owner_reset', AUTH_COOKIE_OPTS);
+                    res.redirect('/login?reset=1');
+                });
+            });
+        });
+    });
+});
+
 // --- Delete Agent (manager or owner) ---
 // The agent's login and schedule are removed immediately. Their previously
 // submitted links are kept as historical records.
