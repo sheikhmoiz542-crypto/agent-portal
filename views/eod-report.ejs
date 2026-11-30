@@ -20,7 +20,7 @@
         <div class="flex gap-2">
             <a href="/agent/<%= username %>" class="bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded text-sm font-semibold transition">&larr; Back to Agent Portal</a>
             <button type="button" data-theme-toggle class="theme-toggle bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded text-sm font-semibold transition"></button>
-            <a href="/logout" class="bg-red-600 hover:bg-red-500 px-4 py-2 rounded text-sm font-semibold transition">Logout</a>
+            <form action="/logout" method="POST" class="inline"><input type="hidden" name="_csrf" value="<%= csrfToken %>"><button type="submit" class="bg-red-600 hover:bg-red-500 px-4 py-2 rounded text-sm font-semibold transition">Logout</button></form>
         </div>
     </nav>
 

@@ -36,6 +36,60 @@ function loadCookieSecret() {
     return crypto.randomBytes(32).toString('hex');
 }
 const COOKIE_SECRET = loadCookieSecret();
+const COOKIE_SECURE = process.env.COOKIE_SECURE !== 'false';
+const AUTH_COOKIE_OPTS = { httpOnly: true, signed: true, sameSite: 'lax', secure: COOKIE_SECURE, path: '/' };
+const CSRF_COOKIE_OPTS = { httpOnly: true, signed: true, sameSite: 'lax', secure: COOKIE_SECURE, path: '/' };
+function setAuthCookies(res, user) {
+    res.cookie('auth_user', user.username, AUTH_COOKIE_OPTS);
+    res.cookie('auth_role', user.role, AUTH_COOKIE_OPTS);
+    res.cookie('auth_version', String(user.session_version || 0), AUTH_COOKIE_OPTS);
+}
+function clearAuthCookies(res) {
+    ['auth_user', 'auth_role', 'auth_version'].forEach((name) => res.clearCookie(name, { path: '/' }));
+}
+function timingSafeEqualStr(a, b) {
+    const aa = Buffer.from(String(a || ''));
+    const bb = Buffer.from(String(b || ''));
+    return aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
+}
+function hashRecoveryCode(code) {
+    return 'sha256:' + crypto.createHash('sha256').update(String(code || '').toUpperCase()).digest('hex');
+}
+function recoveryCodeMatches(stored, code) {
+    if (!stored || !code) return false;
+    const candidate = String(code).toUpperCase();
+    if (String(stored).startsWith('sha256:')) return timingSafeEqualStr(stored, hashRecoveryCode(candidate));
+    return timingSafeEqualStr(String(stored).toUpperCase(), candidate);
+}
+const authAttempts = new Map();
+function attemptKey(req, username) { return `${req.ip || 'unknown'}:${String(username || '').toLowerCase()}`; }
+function isRateLimited(key, max = 10, windowMs = 15 * 60 * 1000) {
+    const now = Date.now();
+    const arr = (authAttempts.get(key) || []).filter((t) => now - t < windowMs);
+    authAttempts.set(key, arr);
+    return arr.length >= max;
+}
+function recordAttempt(key) {
+    const now = Date.now();
+    const arr = (authAttempts.get(key) || []).filter((t) => now - t < 15 * 60 * 1000);
+    arr.push(now);
+    authAttempts.set(key, arr);
+}
+function clearAttempts(key) { authAttempts.delete(key); }
+function normalizeLink(raw) {
+    if (typeof raw !== 'string') return null;
+    const value = raw.trim();
+    if (!value || value.length > 2048) return null;
+    let url;
+    try { url = new URL(value); } catch (e) { return null; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (!url.hostname || !url.hostname.includes('.')) return null;
+    url.username = '';
+    url.password = '';
+    url.hash = '';
+    if (url.pathname.length > 1) url.pathname = url.pathname.replace(/\/+$/, '');
+    return url.toString();
+}
 
 // Persistent database: use the Railway volume at DATA_DIR when available
 // (survives redeploys); otherwise fall back to the bundled database file.
@@ -59,17 +113,6 @@ const db = new sqlite3.Database(DB_PATH, (err) => {
     else console.log('Connected to SQLite database at ' + DB_PATH);
 });
 
-// Agents Data with Unique Passwords
-const agentsData = [
-    { username: 'hugo', name: 'Hugo Schmidt', password: 'Hugo#9214', schedule: ['17:00 - 02:00', '17:00 - 02:00', '17:00 - 02:00', '17:00 - 02:00', '17:00 - 02:00', 'OFF', 'OFF'] },
-    { username: 'carter', name: 'Carter Casey', password: 'Carter$3851', schedule: ['23:00 - 08:00', '23:00 - 08:00', '23:00 - 08:00', '23:00 - 08:00', 'OFF', 'OFF', '23:00 - 08:00'] },
-    { username: 'jared', name: 'Jared', password: 'Jared&7429', schedule: ['00:00 - 09:00', '00:00 - 09:00', 'OFF', 'OFF', '00:00 - 09:00', '00:00 - 09:00', '00:00 - 09:00'] },
-    { username: 'john', name: 'John Jones', password: 'John*6105', schedule: ['OFF', 'OFF', '17:00 - 02:00', '17:00 - 02:00', '17:00 - 02:00', '17:00 - 02:00', '17:00 - 02:00'] },
-    { username: 'mia', name: 'Mia Mall', password: 'Mia@4932', schedule: ['20:00 - 05:00', '20:00 - 05:00', '20:00 - 05:00', '20:00 - 05:00', '20:00 - 05:00', 'OFF', 'OFF'] },
-    { username: 'xavier', name: 'Xavier David', password: 'Xavier#8017', schedule: ['17:00 - 02:00', '17:00 - 05:00', '17:00 - 02:00', '17:00 - 02:00', '17:00 - 02:00', 'OFF', 'OFF'] },
-    { username: 'shawn', name: 'Shawn Smith', password: 'Shawn!2564', schedule: ['17:00 - 02:00', '17:00 - 02:00', '17:00 - 02:00', 'OFF', 'OFF', '17:00 - 02:00', '17:00 - 02:00'] }
-];
-
 db.serialize(() => {
     db.run(`CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -78,32 +121,9 @@ db.serialize(() => {
         full_name TEXT,
         role TEXT,
         mon TEXT, tue TEXT, wed TEXT, thu TEXT, fri TEXT, sat TEXT, sun TEXT
-    )`, () => {
-        db.get(`SELECT * FROM users WHERE username = 'manager'`, (err, row) => {
-            if (!row) {
-                // Fresh install: the app owner's login, created with the Owner role.
-                db.run(`INSERT INTO users (username, password, full_name, role) VALUES ('manager', ?, 'System Manager', 'owner')`,
-                    [bcrypt.hashSync('Ft37kFOT', 10)]);
-            } else if (row.role === 'manager') {
-                // One-time migration: promote the original manager login to Owner.
-                db.run(`UPDATE users SET role = 'owner' WHERE username = 'manager'`);
-            }
-        });
-
-        // Seed defaults ONLY for users that don't exist yet. Never overwrite
-        // existing rows here — schedules edited via the dashboard must persist
-        // across restarts/redeploys.
-        agentsData.forEach(agent => {
-            db.get(`SELECT * FROM users WHERE username = ?`, [agent.username], (err, row) => {
-                if (!row) {
-                    db.run(`INSERT INTO users (username, password, full_name, role, mon, tue, wed, thu, fri, sat, sun) 
-                        VALUES (?, ?, ?, 'agent', ?, ?, ?, ?, ?, ?, ?)`,
-                        [agent.username, bcrypt.hashSync(agent.password, 10), agent.name, agent.schedule[0], agent.schedule[1], agent.schedule[2], agent.schedule[3], agent.schedule[4], agent.schedule[5], agent.schedule[6]]);
-                }
-            });
-        });
-    });
-
+    )`);
+    db.run(`ALTER TABLE users ADD COLUMN email TEXT`, () => {});
+    db.run(`ALTER TABLE users ADD COLUMN session_version INTEGER DEFAULT 0`, () => {});
     db.run(`CREATE TABLE IF NOT EXISTS links (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         username TEXT,
@@ -111,24 +131,14 @@ db.serialize(() => {
         link TEXT,
         date TEXT
     )`);
-    // Migration: exact submission time, used for the agent-shift duplicate check.
-    // Runs on every boot; the error is ignored when the column already exists.
     db.run(`ALTER TABLE links ADD COLUMN submitted_at INTEGER`, () => {});
-    // Multi-week schedules: one row per agent per week (week_start = Monday).
+    db.run(`ALTER TABLE links ADD COLUMN is_followup INTEGER DEFAULT 0`, () => {});
     db.run(`CREATE TABLE IF NOT EXISTS schedules (
         username TEXT NOT NULL,
         week_start TEXT NOT NULL,
         mon TEXT, tue TEXT, wed TEXT, thu TEXT, fri TEXT, sat TEXT, sun TEXT,
         PRIMARY KEY (username, week_start)
     )`);
-    // One-time backfill: copy every agent's live mon..sun into the schedules
-    // table for the current week, so the new system starts from the schedule
-    // already in use. INSERT OR IGNORE keeps it idempotent across boots.
-    db.run(`INSERT OR IGNORE INTO schedules (username, week_start, mon, tue, wed, thu, fri, sat, sun)
-            SELECT username, ?, mon, tue, wed, thu, fri, sat, sun FROM users WHERE role = 'agent'`,
-        [getWeekStart(new Date())], () => {});
-    // Break tracking for the manager/owner portal: every break start/end is
-    // logged here (the agent's own timer keeps using cookies unchanged).
     db.run(`CREATE TABLE IF NOT EXISTS break_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         username TEXT NOT NULL,
@@ -141,34 +151,99 @@ db.serialize(() => {
         exceeded_min INTEGER,
         day TEXT
     )`);
-    // Migration: follow-up flag for links logged via the Follow Up button.
-    // Runs on every boot; the error is ignored when the column already exists.
-    db.run(`ALTER TABLE links ADD COLUMN is_followup INTEGER DEFAULT 0`, () => {});
-
     db.run(`CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
         value TEXT
     )`, () => {
         db.get(`SELECT * FROM meta WHERE key = 'schedule_range'`, (err, row) => {
-            if (!row) {
-                db.run(`INSERT INTO meta (key, value) VALUES ('schedule_range', 'Mon 28 Sep 2026 - Sun 04 Oct 2026')`);
-            }
+            if (!row) db.run(`INSERT INTO meta (key, value) VALUES ('schedule_range', 'Current Week Schedule')`);
         });
+        // Hash any legacy plaintext recovery codes. The code itself stays valid;
+        // only the stored value changes so a database copy does not reveal it.
+        db.all(`SELECT key, value FROM meta WHERE key = 'recovery_code' OR key LIKE 'recovery_code_%'`, (err, rows) => {
+            (rows || []).forEach((row) => {
+                if (row.value && !String(row.value).startsWith('sha256:') && /^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/i.test(row.value)) {
+                    db.run(`UPDATE meta SET value = ? WHERE key = ?`, [hashRecoveryCode(row.value), row.key]);
+                }
+            });
+        });
+    });
+    db.run(`CREATE INDEX IF NOT EXISTS idx_links_date_username ON links(date, username)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_links_link_date ON links(link, date)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_links_username_submitted ON links(username, submitted_at)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_break_log_username_ended ON break_log(username, ended_at)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_break_log_day_username ON break_log(day, username)`);
+    // Secure bootstrap only: no default users are seeded. On a truly empty
+    // database, an Owner is created only when BOOTSTRAP_ADMIN_PASSWORD is set.
+    db.get(`SELECT COUNT(*) AS c FROM users`, (err, row) => {
+        if (err || !row || row.c > 0) return;
+        const bootstrapPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD || '';
+        if (!bootstrapPassword) {
+            console.error('No users exist and BOOTSTRAP_ADMIN_PASSWORD is not set; refusing to create a default login.');
+            return;
+        }
+        const bootstrapUsername = (process.env.BOOTSTRAP_ADMIN_USERNAME || 'manager').trim();
+        db.run(`INSERT INTO users (username, password, full_name, role, session_version) VALUES (?, ?, 'System Manager', 'owner', 0)`,
+            [bootstrapUsername, bcrypt.hashSync(bootstrapPassword, 10)]);
     });
 });
 
 app.set('view engine', 'ejs');
-app.use(bodyParser.urlencoded({ extended: true }));
-app.use(bodyParser.json());
+app.set('trust proxy', 1);
+app.use(bodyParser.urlencoded({ extended: true, limit: '100kb' }));
+app.use(bodyParser.json({ limit: '100kb' }));
 app.use(cookieParser(COOKIE_SECRET));
-app.use(express.static(path.join(__dirname, 'public')));
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    next();
+});
+app.use(loadAuth);
+app.use(csrfProtection);
+app.get(['/index.html', '/app.js', '/style.css'], (req, res) => res.status(404).send('Not found'));
+app.use(express.static(path.join(__dirname, 'public'), { index: false }));
+app.get('/', (req, res) => {
+    const { user, role } = getAuth(req);
+    if (role === 'owner' || role === 'manager') return res.redirect('/manager');
+    if (role === 'agent' && user) return res.redirect(`/agent/${user}`);
+    return res.redirect('/login');
+});
 
 // --- Role-based auth helpers ---
 // Roles: 'owner' (app owner, full access), 'manager' (day-to-day management),
-// 'agent' (own page only). Auth cookies are signed, so they cannot be forged.
-function getAuth(req) {
+// 'agent' (own page only). Cookies are signed, and every request re-checks the
+// user + session version in the database so deleted users and old sessions stop
+// working immediately after deletion or a password reset/change.
+function loadAuth(req, res, next) {
     const c = req.signedCookies || {};
-    return { user: c.auth_user || null, role: c.auth_role || null };
+    if (!c.auth_user) { req.auth = { user: null, role: null }; return next(); }
+    db.get(`SELECT id, username, full_name, role, session_version FROM users WHERE username = ?`, [c.auth_user], (err, row) => {
+        if (err || !row || String(row.session_version || 0) !== String(c.auth_version || '0')) {
+            clearAuthCookies(res);
+            req.auth = { user: null, role: null };
+            return next();
+        }
+        req.auth = { user: row.username, role: row.role, userId: row.id, fullName: row.full_name };
+        next();
+    });
+}
+function csrfProtection(req, res, next) {
+    let token = req.signedCookies && req.signedCookies.csrf_token;
+    if (!token || typeof token !== 'string' || token.length < 32) {
+        token = crypto.randomBytes(32).toString('hex');
+        res.cookie('csrf_token', token, CSRF_COOKIE_OPTS);
+    }
+    res.locals.csrfToken = token;
+    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+    const sent = (req.body && req.body._csrf) || req.get('x-csrf-token') || '';
+    if (!timingSafeEqualStr(sent, token)) return res.status(403).send('Invalid CSRF token.');
+    next();
+}
+function getAuth(req) {
+    return req.auth || { user: null, role: null };
 }
 function requireLogin(req, res, next) {
     if (!getAuth(req).user) return res.redirect('/login');
@@ -423,32 +498,32 @@ app.get('/login', (req, res) => {
 });
 
 app.post('/login', (req, res) => {
-    const { username, password } = req.body;
+    const username = (req.body.username || '').trim();
+    const password = req.body.password || '';
+    const key = attemptKey(req, username);
+    if (isRateLimited(key)) {
+        return res.status(429).render('login', { error: 'Too many attempts. Please try again later.' });
+    }
     db.get(`SELECT * FROM users WHERE username = ?`, [username], (err, user) => {
         if (err || !user) {
+            recordAttempt(key);
             return res.render('login', { error: 'Invalid username or password' });
         }
-
         const stored = user.password || '';
         const isHash = /^\$2[aby]\$/.test(stored);
         const ok = isHash ? bcrypt.compareSync(password, stored) : password === stored;
-
         if (!ok) {
+            recordAttempt(key);
             return res.render('login', { error: 'Invalid username or password' });
         }
-
         if (user.role === 'agent' && user.username !== 'jared' && isMobileUA(req.get('User-Agent'))) {
             return res.render('login', { error: "This page isn't supported on mobile devices." });
         }
-
+        clearAttempts(key);
         if (!isHash) {
-            // Transparent migration: upgrade this plaintext password to a bcrypt hash
             db.run(`UPDATE users SET password = ? WHERE id = ?`, [bcrypt.hashSync(password, 10), user.id]);
         }
-
-        res.cookie('auth_user', user.username, { httpOnly: true, signed: true });
-        res.cookie('auth_role', user.role, { httpOnly: true, signed: true });
-
+        setAuthCookies(res, user);
         if (user.role === 'owner' || user.role === 'manager') {
             res.redirect('/manager');
         } else {
@@ -457,9 +532,9 @@ app.post('/login', (req, res) => {
     });
 });
 
-app.get('/logout', (req, res) => {
-    res.clearCookie('auth_user');
-    res.clearCookie('auth_role');
+app.post('/logout', (req, res) => {
+    clearAuthCookies(res);
+    res.clearCookie('recovery_once', { path: '/' });
     res.redirect('/login');
 });
 
@@ -528,7 +603,10 @@ app.get('/agent/:username', blockAgentOnMobile, (req, res) => {
                     db.all(`SELECT id, link, is_followup FROM links WHERE username = ? AND date = ? ORDER BY id DESC`, [user.username, shiftDate], (err, recentLinks) => {
                         db.get(`SELECT value FROM meta WHERE key = ?`, [`recovery_code_${requestedUsername}`], (err, rcRow) => {
                         const ownPage = loggedRole === 'agent' && loggedUser === requestedUsername;
-                        const recoveryCode = ownPage && rcRow && rcRow.value ? rcRow.value : null;
+                        const recoveryOnce = ownPage && req.signedCookies ? req.signedCookies.recovery_once : null;
+                        if (recoveryOnce) res.clearCookie('recovery_once', { path: '/' });
+                        const recoveryCode = recoveryOnce || null;
+                        const recoveryCodeSet = !!(ownPage && rcRow && rcRow.value);
                         const renderAgentPage = (eod) => res.render('agent', {
                             username: user.username,
                             fullName: user.full_name,
@@ -550,6 +628,7 @@ app.get('/agent/:username', blockAgentOnMobile, (req, res) => {
                             shiftInfo: getShiftProgressInfo(schedFor, schedNow),
                             recentLinks: recentLinks || [],
                             recoveryCode: recoveryCode,
+                            recoveryCodeSet: recoveryCodeSet,
                             eod: eod
                         });
                         // EOD report button (every agent, on their own page): opens the /eod-report page.
@@ -587,35 +666,29 @@ app.get('/eod-report', blockAgentOnMobile, (req, res) => {
 
 app.post('/submit-link/:username', blockAgentOnMobile, (req, res) => {
     const requestedUsername = req.params.username;
-    const { user: loggedUser } = getAuth(req);
-
-    if (!loggedUser || loggedUser !== requestedUsername) {
+    const { user: loggedUser, role: loggedRole } = getAuth(req);
+    if (!loggedUser || loggedRole !== 'agent' || loggedUser !== requestedUsername) {
         return res.redirect('/login');
     }
-
-    const { link } = req.body;
+    const link = normalizeLink(req.body.link);
+    if (!link) {
+        return res.redirect(`/agent/${requestedUsername}?error=` + encodeURIComponent('Please enter a valid http/https link.'));
+    }
     const shiftDate = getShiftDate();
-
-    db.get(`SELECT * FROM users WHERE username = ?`, [requestedUsername], (err, user) => {
+    db.get(`SELECT * FROM users WHERE username = ? AND role = 'agent'`, [requestedUsername], (err, user) => {
         if (!user) return res.redirect('/login');
-
-        // Hard duplicate block: this agent already logged this link in their own shift.
-        // Unchanged — the red "Duplicate link" error stays for the agent's own link.
-        isOwnShiftDuplicate(requestedUsername, link, (dup) => {
-            if (dup) {
-                return res.redirect(`/agent/${requestedUsername}?error=` + encodeURIComponent('Duplicate link \u2014 already submitted.'));
-            }
-            // Cross-agent rule (owner's order, 2026-11-24): if ANY OTHER agent
-            // already logged this link this shift, Submit is an error too — the
-            // link no longer auto-lands as a follow-up. To count it as a
-            // follow-up, the agent must press the Follow Up button instead.
-            isOtherAgentShiftDuplicate(requestedUsername, link, shiftDate, (otherDup) => {
-                if (otherDup) {
-                    return res.redirect(`/agent/${requestedUsername}?error=` + encodeURIComponent('Duplicate link — already submitted.'));
-                }
-                db.run(`INSERT INTO links (username, full_name, link, date, submitted_at, is_followup) VALUES (?, ?, ?, ?, ?, 0)`,
-                    [user.username, user.full_name, link, shiftDate, Date.now()], (err) => {
-                    res.redirect(`/agent/${requestedUsername}?success=` + encodeURIComponent('Link successfully logged!'));
+        db.run('BEGIN IMMEDIATE', (beginErr) => {
+            if (beginErr) return res.redirect(`/agent/${requestedUsername}?error=` + encodeURIComponent('Could not log link. Please try again.'));
+            const rollback = (url) => db.run('ROLLBACK', () => res.redirect(url));
+            isOwnShiftDuplicate(requestedUsername, link, (dup) => {
+                if (dup) return rollback(`/agent/${requestedUsername}?error=` + encodeURIComponent('Duplicate link — already submitted.'));
+                isOtherAgentShiftDuplicate(requestedUsername, link, shiftDate, (otherDup) => {
+                    if (otherDup) return rollback(`/agent/${requestedUsername}?error=` + encodeURIComponent('Duplicate link — already submitted.'));
+                    db.run(`INSERT INTO links (username, full_name, link, date, submitted_at, is_followup) VALUES (?, ?, ?, ?, ?, 0)`,
+                        [user.username, user.full_name, link, shiftDate, Date.now()], (err) => {
+                            if (err) return rollback(`/agent/${requestedUsername}?error=` + encodeURIComponent('Could not log link. Please try again.'));
+                            db.run('COMMIT', () => res.redirect(`/agent/${requestedUsername}?success=` + encodeURIComponent('Link successfully logged!')));
+                        });
                 });
             });
         });
@@ -628,25 +701,27 @@ app.post('/submit-link/:username', blockAgentOnMobile, (req, res) => {
 // but the same agent cannot follow up the same link twice within 6 hours.
 app.post('/submit-followup/:username', blockAgentOnMobile, (req, res) => {
     const requestedUsername = req.params.username;
-    const { user: loggedUser } = getAuth(req);
-
-    if (!loggedUser || loggedUser !== requestedUsername) {
+    const { user: loggedUser, role: loggedRole } = getAuth(req);
+    if (!loggedUser || loggedRole !== 'agent' || loggedUser !== requestedUsername) {
         return res.redirect('/login');
     }
-
-    const { link } = req.body;
+    const link = normalizeLink(req.body.link);
+    if (!link) {
+        return res.redirect(`/agent/${requestedUsername}?error=` + encodeURIComponent('Please enter a valid http/https link.') + `&followup=1`);
+    }
     const shiftDate = getShiftDate();
-
-    db.get(`SELECT * FROM users WHERE username = ?`, [requestedUsername], (err, user) => {
+    db.get(`SELECT * FROM users WHERE username = ? AND role = 'agent'`, [requestedUsername], (err, user) => {
         if (!user) return res.redirect('/login');
-
-        checkFollowupCooldown(requestedUsername, link, (coolErr) => {
-            if (coolErr) {
-                return res.redirect(`/agent/${requestedUsername}?error=` + encodeURIComponent(coolErr) + `&followup=1`);
-            }
-            db.run(`INSERT INTO links (username, full_name, link, date, submitted_at, is_followup) VALUES (?, ?, ?, ?, ?, 1)`,
-                [user.username, user.full_name, link, shiftDate, Date.now()], (err) => {
-                res.redirect(`/agent/${requestedUsername}?success=` + encodeURIComponent('Follow-up logged!') + `&followup=1`);
+        db.run('BEGIN IMMEDIATE', (beginErr) => {
+            if (beginErr) return res.redirect(`/agent/${requestedUsername}?error=` + encodeURIComponent('Could not log follow-up. Please try again.') + `&followup=1`);
+            const rollback = (url) => db.run('ROLLBACK', () => res.redirect(url));
+            checkFollowupCooldown(requestedUsername, link, (coolErr) => {
+                if (coolErr) return rollback(`/agent/${requestedUsername}?error=` + encodeURIComponent(coolErr) + `&followup=1`);
+                db.run(`INSERT INTO links (username, full_name, link, date, submitted_at, is_followup) VALUES (?, ?, ?, ?, ?, 1)`,
+                    [user.username, user.full_name, link, shiftDate, Date.now()], (err) => {
+                        if (err) return rollback(`/agent/${requestedUsername}?error=` + encodeURIComponent('Could not log follow-up. Please try again.') + `&followup=1`);
+                        db.run('COMMIT', () => res.redirect(`/agent/${requestedUsername}?success=` + encodeURIComponent('Follow-up logged!') + `&followup=1`));
+                    });
             });
         });
     });
@@ -712,7 +787,7 @@ function checkFollowupCooldown(username, link, cb) {
 app.get('/api/check-duplicate', requireLogin, blockAgentOnMobile, (req, res) => {
     const { user: loggedUser, role: loggedRole } = getAuth(req);
     if (loggedRole !== 'agent') return res.json({ duplicate: false });
-    const link = req.query.link || '';
+    const link = normalizeLink(req.query.link || '');
     if (!link) return res.json({ duplicate: false });
     isOwnShiftDuplicate(loggedUser, link, (dup) => res.json({ duplicate: dup }));
 });
@@ -720,13 +795,13 @@ app.get('/api/check-duplicate', requireLogin, blockAgentOnMobile, (req, res) => 
 // Delete one of the agent's own links (e.g. wrongly entered)
 app.post('/delete-link/:username', blockAgentOnMobile, (req, res) => {
     const requestedUsername = req.params.username;
-    const { user: loggedUser } = getAuth(req);
-    if (!loggedUser || loggedUser !== requestedUsername) {
+    const { user: loggedUser, role: loggedRole } = getAuth(req);
+    if (!loggedUser || loggedRole !== 'agent' || loggedUser !== requestedUsername) {
         return res.redirect('/login');
     }
     const linkId = parseInt(req.body.link_id);
     if (!linkId) return res.redirect(`/agent/${requestedUsername}`);
-    db.run(`DELETE FROM links WHERE id = ? AND username = ?`, [linkId, requestedUsername], () => {
+    db.run(`DELETE FROM links WHERE id = ? AND username = ? AND date = ?`, [linkId, requestedUsername, getShiftDate()], () => {
         res.redirect(`/agent/${requestedUsername}?success=` + encodeURIComponent('Link deleted.'));
     });
 });
@@ -735,20 +810,22 @@ app.post('/toggle-break/:username', blockAgentOnMobile, (req, res) => {
     const requestedUsername = req.params.username;
     const { user: loggedUser, role: loggedRole } = getAuth(req);
 
-    if (!loggedUser || (loggedRole === 'agent' && loggedUser !== requestedUsername)) {
+    if (!loggedUser || loggedRole !== 'agent' || loggedUser !== requestedUsername) {
         return res.redirect('/login');
     }
 
-    const newStatus = req.body.status || 'off';
+    const newStatus = ['off', 'break1', 'break2', 'break3'].includes(req.body.status) ? req.body.status : 'off';
     const currentStatus = req.cookies[`break_${requestedUsername}`] || 'off';
     const startTime = req.cookies[`break_start_${requestedUsername}`];
 
     if (currentStatus !== 'off' && newStatus === 'off' && startTime) {
-        const elapsedSecs = Math.floor((Date.now() - parseInt(startTime)) / 1000);
+        const elapsedSecs = Math.max(0, Math.floor((Date.now() - parseInt(startTime)) / 1000));
         const elapsedMins = Math.ceil(elapsedSecs / 60);
 
         let remKey = currentStatus === 'break1' ? `b1_rem_${requestedUsername}` : (currentStatus === 'break2' ? `b2_rem_${requestedUsername}` : `b3_rem_${requestedUsername}`);
         let currentRem = req.cookies[remKey] !== undefined ? parseInt(req.cookies[remKey]) : (currentStatus === 'break1' ? 30 : 15);
+        if (!Number.isFinite(currentRem)) currentRem = currentStatus === 'break1' ? 30 : 15;
+        currentRem = Math.max(0, Math.min(currentStatus === 'break1' ? 30 : 15, currentRem));
         const breakTotal = currentStatus === 'break1' ? 30 : 15;
         const breakLabel = currentStatus === 'break1' ? 'Break 1' : (currentStatus === 'break2' ? 'Break 2' : 'Break 3');
         const exceededMins = Math.max(0, elapsedMins - currentRem);
@@ -761,7 +838,8 @@ app.post('/toggle-break/:username', blockAgentOnMobile, (req, res) => {
             [Date.now(), elapsedMins, exceededMins, requestedUsername], () => {});
 
         if (exceededMins > 0) {
-            const prevExceed = req.cookies[`exceed_${requestedUsername}`] !== undefined ? parseInt(req.cookies[`exceed_${requestedUsername}`]) : 0;
+            const prevExceedRaw = req.cookies[`exceed_${requestedUsername}`] !== undefined ? parseInt(req.cookies[`exceed_${requestedUsername}`]) : 0;
+            const prevExceed = Number.isFinite(prevExceedRaw) ? Math.max(0, prevExceedRaw) : 0;
             res.cookie(`exceed_${requestedUsername}`, prevExceed + exceededMins, { httpOnly: true });
             res.cookie(`break_${requestedUsername}`, 'off', { httpOnly: true });
             return res.redirect(`/agent/${requestedUsername}?breaknotice=` + encodeURIComponent(`Break ended — you went ${exceededMins} min over your ${breakLabel} (${breakTotal} min). ${exceededMins} min deducted from overall break time.`));
@@ -889,7 +967,7 @@ app.get('/manager', requireManager, (req, res) => {
     const { user: loggedUser, role: loggedRole } = getAuth(req);
     const isOwner = loggedRole === 'owner';
 
-    const selectedAgent = req.query.agent || '';
+    const selectedAgent = /^[a-z0-9._-]{1,64}$/i.test(req.query.agent || '') ? req.query.agent : '';
     // Date-range filter: ?from=YYYY-MM-DD & ?to=YYYY-MM-DD (legacy ?date= = single day).
     let selectedFrom = req.query.from || '';
     let selectedTo = req.query.to || '';
@@ -930,9 +1008,10 @@ app.get('/manager', requireManager, (req, res) => {
                     db.all(`SELECT username, full_name, email, role FROM users WHERE role IN ('owner', 'manager') ORDER BY full_name`, (err, managers) => {
                         db.get(`SELECT value FROM meta WHERE key = ?`, [`recovery_code_${loggedUser}`], (err, rcRow) => {
                             db.get(`SELECT value FROM meta WHERE key = 'recovery_code'`, (err, legacyRow) => {
-                                // Legacy fallback: codes generated before per-user keys (owner only)
-                                const legacyCode = (loggedRole === 'owner' && legacyRow && legacyRow.value) ? legacyRow.value : null;
-                                const recoveryCode = (rcRow && rcRow.value) || legacyCode || null;
+                                const recoveryOnce = req.signedCookies ? req.signedCookies.recovery_once : null;
+                                if (recoveryOnce) res.clearCookie('recovery_once', { path: '/' });
+                                const recoveryCode = recoveryOnce || null;
+                                const recoveryCodeSet = !!((rcRow && rcRow.value) || (loggedRole === 'owner' && legacyRow && legacyRow.value));
                                 // Week tabs for multi-week scheduling: current week onward.
                                 // ?week=YYYY-MM-DD selects the week being edited (defaults to current).
                                 const selectedWeek = (/^\d{4}-\d{2}-\d{2}$/.test(req.query.week || '')) ? req.query.week : getWeekStart(new Date());
@@ -960,6 +1039,7 @@ app.get('/manager', requireManager, (req, res) => {
                                     agents: agents || [],
                                     managers: managers || [],
                                     recoveryCode: recoveryCode,
+                                    recoveryCodeSet: recoveryCodeSet,
                                     dailyStats: dailyStats || [],
                                     scheduleRange: metaRow ? metaRow.value : '',
                                     selectedFrom: selectedFrom,
@@ -1206,8 +1286,8 @@ app.post('/add-agent', requireManager, (req, res) => {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         return res.redirect('/manager?error=' + encodeURIComponent('Please enter a valid email address.'));
     }
-    if (password.length < 4) {
-        return res.redirect('/manager?error=' + encodeURIComponent('Password must be at least 4 characters long.'));
+    if (password.length < 8) {
+        return res.redirect('/manager?error=' + encodeURIComponent('Password must be at least 8 characters long.'));
     }
 
     ensureEmailColumn(() => {
@@ -1256,8 +1336,8 @@ app.post('/add-manager', requireOwner, (req, res) => {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         return res.redirect('/manager?error=' + encodeURIComponent('Please enter a valid email address.'));
     }
-    if (password.length < 4) {
-        return res.redirect('/manager?error=' + encodeURIComponent('Password must be at least 4 characters long.'));
+    if (password.length < 8) {
+        return res.redirect('/manager?error=' + encodeURIComponent('Password must be at least 8 characters long.'));
     }
 
     ensureEmailColumn(() => {
@@ -1307,7 +1387,9 @@ app.post('/delete-manager', requireOwner, (req, res) => {
             if (err) {
                 return res.redirect('/manager?error=' + encodeURIComponent('Could not delete manager.'));
             }
-            res.redirect('/manager?success=' + encodeURIComponent(`Manager "${target.full_name}" (${username}) deleted.`));
+            db.run(`DELETE FROM meta WHERE key = ?`, [`recovery_code_${username}`], () => {
+                res.redirect('/manager?success=' + encodeURIComponent(`Manager "${target.full_name}" (${username}) deleted.`));
+            });
         });
     });
 });
@@ -1319,11 +1401,12 @@ app.post('/generate-recovery-code', requireLogin, blockAgentOnMobile, (req, res)
     const { user: loggedUser, role: loggedRole } = getAuth(req);
     const back = loggedRole === 'agent' ? `/agent/${loggedUser}` : '/manager';
     const code = generateRecoveryCode();
-    db.run(`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`, [`recovery_code_${loggedUser}`, code], (err) => {
+    db.run(`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`, [`recovery_code_${loggedUser}`, hashRecoveryCode(code)], (err) => {
         if (err) {
             return res.redirect(back + '?error=' + encodeURIComponent('Could not generate recovery code.'));
         }
-        res.redirect(back + '?success=' + encodeURIComponent('New recovery code generated! Write it down somewhere safe — it is your lifeline if you forget your password.'));
+        res.cookie('recovery_once', code, { ...AUTH_COOKIE_OPTS, maxAge: 5 * 60 * 1000 });
+        res.redirect(back + '?success=' + encodeURIComponent('New recovery code generated! Copy it now — it is shown only once.'));
     });
 });
 
@@ -1337,15 +1420,15 @@ app.post('/reset-manager-password', requireOwner, (req, res) => {
     if (!username || !newPassword) {
         return res.redirect('/manager?error=' + encodeURIComponent('Username and new password are required.'));
     }
-    if (newPassword.length < 4) {
-        return res.redirect('/manager?error=' + encodeURIComponent('Password must be at least 4 characters long.'));
+    if (newPassword.length < 8) {
+        return res.redirect('/manager?error=' + encodeURIComponent('Password must be at least 8 characters long.'));
     }
 
     db.get(`SELECT * FROM users WHERE username = ?`, [username], (err, target) => {
         if (err || !target || target.role !== 'manager') {
             return res.redirect('/manager?error=' + encodeURIComponent('Manager not found.'));
         }
-        db.run(`UPDATE users SET password = ? WHERE username = ?`, [bcrypt.hashSync(newPassword, 10), username], (err) => {
+        db.run(`UPDATE users SET password = ?, session_version = COALESCE(session_version, 0) + 1 WHERE username = ?`, [bcrypt.hashSync(newPassword, 10), username], (err) => {
             if (err) {
                 return res.redirect('/manager?error=' + encodeURIComponent('Could not reset password.'));
             }
@@ -1366,12 +1449,15 @@ app.post('/forgot-password', (req, res) => {
     const confirmPassword = req.body.confirm_password || '';
 
     const fail = (msg) => res.render('forgot-password', { error: msg });
+    const key = attemptKey(req, username);
+    if (isRateLimited(key)) return res.status(429).render('forgot-password', { error: 'Too many attempts. Please try again later.' });
+    const failCounted = (msg) => { recordAttempt(key); return fail(msg); };
 
     if (!username || !code || !newPassword || !confirmPassword) {
         return fail('Please fill in all fields.');
     }
-    if (newPassword.length < 4) {
-        return fail('New password must be at least 4 characters long.');
+    if (newPassword.length < 8) {
+        return fail('New password must be at least 8 characters long.');
     }
     if (newPassword !== confirmPassword) {
         return fail('New passwords do not match.');
@@ -1379,30 +1465,32 @@ app.post('/forgot-password', (req, res) => {
 
     db.get(`SELECT * FROM users WHERE username = ?`, [username], (err, user) => {
         if (err || !user) {
-            return fail('Invalid username or recovery code.');
+            return failCounted('Invalid username or recovery code.');
         }
         db.get(`SELECT value FROM meta WHERE key = ?`, [`recovery_code_${username}`], (err, rcRow) => {
-            if (rcRow && rcRow.value && rcRow.value.toUpperCase() === code) {
+            if (rcRow && recoveryCodeMatches(rcRow.value, code)) {
                 return doReset();
             }
-            // Legacy fallback: codes generated before per-user keys (owner only)
             if (user.role !== 'owner') {
-                return fail('Invalid username or recovery code.');
+                return failCounted('Invalid username or recovery code.');
             }
             db.get(`SELECT value FROM meta WHERE key = 'recovery_code'`, (err, legacyRow) => {
-                if (err || !legacyRow || !legacyRow.value || legacyRow.value.toUpperCase() !== code) {
-                    return fail('Invalid username or recovery code.');
+                if (err || !legacyRow || !recoveryCodeMatches(legacyRow.value, code)) {
+                    return failCounted('Invalid username or recovery code.');
                 }
                 doReset();
             });
         });
 
         function doReset() {
-            db.run(`UPDATE users SET password = ? WHERE username = ?`, [bcrypt.hashSync(newPassword, 10), username], (err) => {
+            db.run(`UPDATE users SET password = ?, session_version = COALESCE(session_version, 0) + 1 WHERE username = ?`, [bcrypt.hashSync(newPassword, 10), username], (err) => {
                 if (err) {
                     return fail('Could not reset password. Please try again.');
                 }
-                res.redirect('/login');
+                clearAttempts(key);
+                db.run(`DELETE FROM meta WHERE key IN (?, 'recovery_code')`, [`recovery_code_${username}`], () => {
+                    res.redirect('/login');
+                });
             });
         }
     });
@@ -1429,7 +1517,11 @@ app.post('/delete-agent', requireManager, (req, res) => {
             if (err) {
                 return res.redirect('/manager?error=' + encodeURIComponent('Could not delete agent.'));
             }
-            res.redirect('/manager?success=' + encodeURIComponent(`Agent "${target.full_name}" (${username}) deleted.`));
+            db.run(`DELETE FROM schedules WHERE username = ?`, [username], () => {
+                db.run(`DELETE FROM meta WHERE key = ?`, [`recovery_code_${username}`], () => {
+                    res.redirect('/manager?success=' + encodeURIComponent(`Agent "${target.full_name}" (${username}) deleted.`));
+                });
+            });
         });
     });
 });
@@ -1445,8 +1537,8 @@ app.post('/reset-agent-password', requireManager, (req, res) => {
     if (!username || !newPassword) {
         return res.redirect('/manager?error=' + encodeURIComponent('Username and new password are required.'));
     }
-    if (newPassword.length < 4) {
-        return res.redirect('/manager?error=' + encodeURIComponent('Password must be at least 4 characters long.'));
+    if (newPassword.length < 8) {
+        return res.redirect('/manager?error=' + encodeURIComponent('Password must be at least 8 characters long.'));
     }
 
     db.get(`SELECT * FROM users WHERE username = ?`, [username], (err, target) => {
@@ -1456,7 +1548,7 @@ app.post('/reset-agent-password', requireManager, (req, res) => {
         if (target.role !== 'agent') {
             return res.redirect('/manager?error=' + encodeURIComponent('Only agent passwords can be reset here.'));
         }
-        db.run(`UPDATE users SET password = ? WHERE username = ?`, [bcrypt.hashSync(newPassword, 10), username], (err) => {
+        db.run(`UPDATE users SET password = ?, session_version = COALESCE(session_version, 0) + 1 WHERE username = ?`, [bcrypt.hashSync(newPassword, 10), username], (err) => {
             if (err) {
                 return res.redirect('/manager?error=' + encodeURIComponent('Could not reset password.'));
             }
@@ -1477,8 +1569,8 @@ app.post('/change-password', requireLogin, blockAgentOnMobile, (req, res) => {
     if (!currentPassword || !newPassword || !confirmPassword) {
         return res.redirect(back + '?error=' + encodeURIComponent('Please fill in all password fields.'));
     }
-    if (newPassword.length < 4) {
-        return res.redirect(back + '?error=' + encodeURIComponent('New password must be at least 4 characters long.'));
+    if (newPassword.length < 8) {
+        return res.redirect(back + '?error=' + encodeURIComponent('New password must be at least 8 characters long.'));
     }
     if (newPassword !== confirmPassword) {
         return res.redirect(back + '?error=' + encodeURIComponent('New passwords do not match.'));
@@ -1494,10 +1586,11 @@ app.post('/change-password', requireLogin, blockAgentOnMobile, (req, res) => {
         if (!ok) {
             return res.redirect(back + '?error=' + encodeURIComponent('Current password is incorrect.'));
         }
-        db.run(`UPDATE users SET password = ? WHERE username = ?`, [bcrypt.hashSync(newPassword, 10), loggedUser], (err) => {
+        db.run(`UPDATE users SET password = ?, session_version = COALESCE(session_version, 0) + 1 WHERE username = ?`, [bcrypt.hashSync(newPassword, 10), loggedUser], (err) => {
             if (err) {
                 return res.redirect(back + '?error=' + encodeURIComponent('Could not change password.'));
             }
+            setAuthCookies(res, { username: user.username, role: user.role, session_version: (user.session_version || 0) + 1 });
             res.redirect(back + '?success=' + encodeURIComponent('Password changed successfully.'));
         });
     });

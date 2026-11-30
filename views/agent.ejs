@@ -23,11 +23,11 @@
                 <% } %>
                 <button type="button" data-theme-toggle class="theme-toggle flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition"></button>
                 <button type="button" onclick="openPwModal()" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition">Change Password</button>
-                <form action="/generate-recovery-code" method="POST"<% if (recoveryCode) { %> onsubmit="return confirm('Generate a new recovery code? The old one will stop working.');"<% } %>>
+                <form action="/generate-recovery-code" method="POST"<% if (recoveryCodeSet) { %> onsubmit="return confirm('Generate a new recovery code? The old one will stop working.');"<% } %>><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                     <button type="submit" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition">Recovery Code</button>
                 </form>
                 <div class="border-t border-slate-700 my-1"></div>
-                <a href="/logout" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-red-400 hover:bg-slate-700 transition">Logout</a>
+                <form action="/logout" method="POST"><input type="hidden" name="_csrf" value="<%= csrfToken %>"><button type="submit" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-red-400 hover:bg-slate-700 transition">Logout</button></form>
             </div>
         </div>
     </nav>
@@ -45,7 +45,7 @@
             <!-- Submit Link Card -->
             <div class="bg-slate-800 p-6 rounded-xl border border-slate-700 shadow-lg">
                 <h2 class="text-lg font-semibold mb-4 text-indigo-300">Submit Work Link</h2>
-                <form action="/submit-link/<%= username %>" method="POST" class="flex gap-3">
+                <form action="/submit-link/<%= username %>" method="POST" class="flex gap-3"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                     <input type="url" id="linkInput" name="link" placeholder="Paste your link here..." required autocomplete="off" class="flex-1 bg-slate-900 border border-slate-700 rounded p-2 text-white focus:outline-none focus:border-indigo-500">
                     <button type="submit" class="bg-indigo-600 hover:bg-indigo-500 px-6 py-2 rounded font-semibold transition">Submit</button>
                     <button type="submit" formaction="/submit-followup/<%= username %>" class="bg-amber-500 hover:bg-amber-400 text-slate-900 px-6 py-2 rounded font-semibold transition">Follow Up</button>
@@ -171,13 +171,13 @@
                             </div>
                             <div id="countdown" class="text-2xl font-bold text-emerald-400 tabular-nums">--:--</div>
                         </div>
-                        <form action="/toggle-break/<%= username %>" method="POST">
+                        <form action="/toggle-break/<%= username %>" method="POST"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                             <input type="hidden" name="status" value="off">
                             <button type="submit" class="w-full bg-red-600 hover:bg-red-500 py-2 rounded font-semibold transition text-sm">End Break</button>
                         </form>
                     </div>
                 <% } else { %>
-                    <form action="/toggle-break/<%= username %>" method="POST" onsubmit="return pickBreak()">
+                    <form action="/toggle-break/<%= username %>" method="POST" onsubmit="return pickBreak()"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                         <input type="hidden" name="status" id="breakChoice" value="">
                         <div class="grid grid-cols-3 gap-3 mb-4">
                             <% const breakOpts = [
@@ -225,9 +225,9 @@
                     <% } else { %>
                         <% recentLinks.forEach(item => { %>
                             <div class="bg-slate-900 p-2 rounded text-sm border border-slate-750 flex items-center gap-2">
-                                <a href="<%= item.link %>" target="_blank" class="text-indigo-400 hover:underline truncate flex-1 min-w-0"><%= item.link %></a>
+                                <a href="<%= item.link %>" target="_blank" rel="noopener noreferrer" class="text-indigo-400 hover:underline truncate flex-1 min-w-0"><%= item.link %></a>
                                 <% if (item.is_followup) { %><span class="shrink-0 bg-amber-500/20 text-amber-300 border border-amber-600/40 px-1.5 py-0.5 rounded text-[10px] font-bold">follow-up</span><% } %>
-                                <form action="/delete-link/<%= username %>" method="POST" onsubmit="return confirm('Delete this link?');" class="shrink-0">
+                                <form action="/delete-link/<%= username %>" method="POST" onsubmit="return confirm('Delete this link?');" class="shrink-0"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                                     <input type="hidden" name="link_id" value="<%= item.id %>">
                                     <button type="submit" title="Delete link" class="text-slate-500 hover:text-red-400 font-bold px-1 leading-none text-base">&times;</button>
                                 </form>
@@ -286,17 +286,24 @@
                 </div>
             </div>
 
-            <!-- Account Recovery (shown only once a code exists; generate it from the ⋮ menu) -->
-            <% if (recoveryCode) { %>
+            <!-- Account Recovery (code is shown only once after generation) -->
+            <% if (recoveryCode || recoveryCodeSet) { %>
             <div class="bg-slate-800 p-6 rounded-xl border border-amber-600/30 shadow-lg">
                 <h2 class="text-lg font-semibold mb-1 text-amber-300">Account Recovery</h2>
-                <p class="text-xs text-slate-500 mb-4">Forgot your password? Use this code on the "Forgot password?" page. Keep it safe.</p>
+                <% if (recoveryCode) { %>
+                <p class="text-xs text-slate-500 mb-4">Save this code now — for security, it is shown only once. Use it on the "Forgot password?" page if you forget your password.</p>
                 <div class="flex flex-wrap items-center gap-3">
                     <code class="bg-slate-900 border border-amber-600/40 text-amber-200 font-mono font-bold tracking-widest px-3 py-2 rounded select-all"><%= recoveryCode %></code>
-                    <form action="/generate-recovery-code" method="POST" onsubmit="return confirm('Generate a new recovery code? The old one will stop working.');">
+                    <form action="/generate-recovery-code" method="POST" onsubmit="return confirm('Generate a new recovery code? The old one will stop working.');"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                         <button type="submit" class="bg-slate-700 hover:bg-slate-600 px-3 py-2 rounded text-xs font-semibold transition">New Code</button>
                     </form>
                 </div>
+                <% } else { %>
+                <p class="text-xs text-slate-500 mb-4">Recovery code is set. For security, it is not shown again. Generate a new code only if you lost the old one.</p>
+                <form action="/generate-recovery-code" method="POST" onsubmit="return confirm('Generate a new recovery code? The old one will stop working.');"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                    <button type="submit" class="bg-slate-700 hover:bg-slate-600 px-3 py-2 rounded text-xs font-semibold transition">New Code</button>
+                </form>
+                <% } %>
             </div>
             <% } %>
 
@@ -310,7 +317,7 @@
                 <h2 class="text-lg font-semibold text-indigo-300">Change Password</h2>
                 <button type="button" onclick="closePwModal()" class="text-slate-500 hover:text-white text-2xl leading-none">&times;</button>
             </div>
-            <form action="/change-password" method="POST" class="space-y-3">
+            <form action="/change-password" method="POST" class="space-y-3"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                 <div>
                     <label class="block text-sm text-slate-400 mb-1">Current Password</label>
                     <div class="relative">
