@@ -156,6 +156,21 @@ db.serialize(() => {
     )`);
     db.run(`ALTER TABLE links ADD COLUMN submitted_at INTEGER`, () => {});
     db.run(`ALTER TABLE links ADD COLUMN is_followup INTEGER DEFAULT 0`, () => {});
+    // Quality Check (Jared-only test, 2026-12-10): one review per link.
+    db.run(`CREATE TABLE IF NOT EXISTS link_quality (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        link_id INTEGER UNIQUE,
+        username TEXT,
+        reviewer TEXT,
+        score INTEGER,
+        greeting INTEGER,
+        communication INTEGER,
+        resolution INTEGER,
+        comment TEXT,
+        created_at INTEGER,
+        updated_at INTEGER
+    )`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_link_quality_username ON link_quality(username, created_at)`);
     db.run(`CREATE TABLE IF NOT EXISTS schedules (
         username TEXT NOT NULL,
         week_start TEXT NOT NULL,
@@ -584,6 +599,8 @@ app.get('/agent/:username', blockAgentOnMobile, (req, res) => {
                         if (recoveryOnce) res.clearCookie('recovery_once', { path: '/' });
                         const recoveryCode = recoveryOnce || null;
                         const recoveryCodeSet = !!(ownPage && rcRow && rcRow.value);
+                        // Quality Check (Jared-only test): Jared's own reviews.
+                        db.all(`SELECT q.*, l.link, l.date FROM link_quality q JOIN links l ON l.id = q.link_id WHERE q.username = ? ORDER BY q.created_at DESC`, [requestedUsername], (err, qualityRows) => {
                         const renderAgentPage = (eod) => res.render('agent', {
                             username: user.username,
                             fullName: user.full_name,
@@ -606,11 +623,13 @@ app.get('/agent/:username', blockAgentOnMobile, (req, res) => {
                             recentLinks: recentLinks || [],
                             recoveryCode: recoveryCode,
                             recoveryCodeSet: recoveryCodeSet,
+                            qualityReviews: qualityRows || [],
                             eod: eod
                         });
                         // EOD report button: agents on their own page, plus manager/owner
                         // when viewing an agent page (owner's order, 2026-11-30).
                         renderAgentPage(ownPage || loggedRole === 'manager' || loggedRole === 'owner' ? true : null);
+                        });
                         });
                         }); // end getBreakState
                     });
@@ -652,6 +671,41 @@ app.get('/eod-report', blockAgentOnMobile, (req, res) => {
                 const backLabel = aRow ? 'Back to Agent Portal' : 'Back to Manager Portal';
                 res.render('eod-report', { username: aRow ? aRow.username : loggedUser, fullName, date: eodDate, rows, team, backHref, backLabel });
             });
+        });
+    });
+});
+
+// Quality Check (Jared-only test, 2026-12-10): manager/owner reviews one of
+// Jared's submitted links — listen via the link, then score 1-5 + comment.
+// All labels are in English by the owner's order. One review per link.
+app.get('/quality-check/:linkId', requireManager, (req, res) => {
+    const linkId = parseInt(req.params.linkId, 10);
+    if (!linkId) return res.redirect('/manager?error=' + encodeURIComponent('Invalid link.'));
+    db.get(`SELECT * FROM links WHERE id = ? AND username = 'jared'`, [linkId], (err, link) => {
+        if (!link) return res.redirect('/manager?error=' + encodeURIComponent('Quality Check is only available for Jared during the test.'));
+        db.get(`SELECT * FROM link_quality WHERE link_id = ?`, [linkId], (err, qa) => {
+            res.render('quality-check', { link, qa: qa || null, error: req.query.error || null });
+        });
+    });
+});
+
+app.post('/quality-check/:linkId', requireManager, (req, res) => {
+    const { user: reviewer } = getAuth(req);
+    const linkId = parseInt(req.params.linkId, 10);
+    if (!linkId) return res.redirect('/manager?error=' + encodeURIComponent('Invalid link.'));
+    const num = (v) => { const n = parseInt(v, 10); return (n >= 1 && n <= 5) ? n : null; };
+    const score = num(req.body.score), greeting = num(req.body.greeting), communication = num(req.body.communication), resolution = num(req.body.resolution);
+    const comment = String(req.body.comment || '').trim().slice(0, 500);
+    if (!score || !greeting || !communication || !resolution) {
+        return res.redirect(`/quality-check/${linkId}?error=` + encodeURIComponent('Please give a score from 1 to 5 for every category.'));
+    }
+    db.get(`SELECT * FROM links WHERE id = ? AND username = 'jared'`, [linkId], (err, link) => {
+        if (!link) return res.redirect('/manager?error=' + encodeURIComponent('Quality Check is only available for Jared during the test.'));
+        const now = Date.now();
+        db.run(`INSERT INTO link_quality (link_id, username, reviewer, score, greeting, communication, resolution, comment, created_at, updated_at) VALUES (?, 'jared', ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(link_id) DO UPDATE SET reviewer=excluded.reviewer, score=excluded.score, greeting=excluded.greeting, communication=excluded.communication, resolution=excluded.resolution, comment=excluded.comment, updated_at=excluded.updated_at`, [linkId, reviewer, score, greeting, communication, resolution, comment, now, now], (err) => {
+            if (err) return res.redirect(`/quality-check/${linkId}?error=` + encodeURIComponent('Could not save the review. Please try again.'));
+            logAudit(req, 'quality.review', 'link', String(linkId), { score, greeting, communication, resolution });
+            res.redirect('/manager?success=' + encodeURIComponent('Quality review saved for Jared.'));
         });
     });
 });
@@ -1029,6 +1083,10 @@ app.get('/manager', requireManager, (req, res) => {
                                                                 timeStr: new Date(r.created_at).toLocaleString('en-GB', { timeZone: 'Asia/Karachi', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }),
                                                                 detailsStr: r.details || ''
                                                             }));
+                                                            // Quality Check (Jared-only test): reviewed score per link id.
+                                                            db.all(`SELECT link_id, score FROM link_quality`, (err, qRows) => {
+                                                            const qualityByLink = {};
+                                                            (qRows || []).forEach(r => { qualityByLink[r.link_id] = r.score; });
                                                             res.render('manager', {
                                                                 links: filteredLinks || [],
                                                                 filteredTotal,
@@ -1057,7 +1115,9 @@ app.get('/manager', requireManager, (req, res) => {
                                                                 weeks,
                                                                 weekSchedules,
                                                                 liveBreaks: liveBreaks || [],
-                                                                breakToday: breakToday || []
+                                                                breakToday: breakToday || [],
+                                                                qualityByLink
+                                                            });
                                                             });
                                                         });
                                                     });

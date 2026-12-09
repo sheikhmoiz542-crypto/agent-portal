@@ -236,6 +236,31 @@
                     <% } %>
                 </div>
             </div>
+
+            <% if (username === 'jared') { %>
+            <!-- My Quality Scores (Jared-only test) -->
+            <div class="bg-slate-800 p-6 rounded-xl border border-slate-700 shadow-lg">
+                <h2 class="text-lg font-semibold mb-4 text-indigo-300">My Quality Scores</h2>
+                <div class="space-y-2 max-h-64 overflow-y-auto">
+                    <% if (!qualityReviews || qualityReviews.length === 0) { %>
+                        <p class="text-sm text-slate-500">No quality reviews yet.</p>
+                    <% } else { %>
+                        <% qualityReviews.forEach(r => { %>
+                            <div class="bg-slate-900 p-3 rounded border border-slate-750 text-sm space-y-1">
+                                <div class="flex flex-wrap justify-between items-center gap-2">
+                                    <span class="text-slate-400 text-xs"><%= r.date %></span>
+                                    <span class="bg-emerald-600/30 text-emerald-300 px-2.5 py-1 rounded text-xs font-bold">Score: <%= r.score %>/5</span>
+                                </div>
+                                <a href="<%= r.link %>" target="_blank" rel="noopener noreferrer" class="text-indigo-400 hover:underline break-all"><%= r.link %></a>
+                                <div class="text-xs text-slate-400">Greeting <%= r.greeting %>/5 · Communication <%= r.communication %>/5 · Resolution <%= r.resolution %>/5</div>
+                                <% if (r.comment) { %><p class="text-slate-300 text-sm">&ldquo;<%= r.comment %>&rdquo;</p><% } %>
+                                <div class="text-xs text-slate-500">Reviewed by <%= r.reviewer %></div>
+                            </div>
+                        <% }) %>
+                    <% } %>
+                </div>
+            </div>
+            <% } %>
         </div>
 
         <!-- Right: Leaderboard & Schedule -->
