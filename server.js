@@ -599,8 +599,6 @@ app.get('/agent/:username', blockAgentOnMobile, (req, res) => {
                         if (recoveryOnce) res.clearCookie('recovery_once', { path: '/' });
                         const recoveryCode = recoveryOnce || null;
                         const recoveryCodeSet = !!(ownPage && rcRow && rcRow.value);
-                        // Quality Check (Jared-only test): Jared's own reviews.
-                        db.all(`SELECT q.*, l.link, l.date FROM link_quality q JOIN links l ON l.id = q.link_id WHERE q.username = ? ORDER BY q.created_at DESC`, [requestedUsername], (err, qualityRows) => {
                         const renderAgentPage = (eod) => res.render('agent', {
                             username: user.username,
                             fullName: user.full_name,
@@ -623,13 +621,11 @@ app.get('/agent/:username', blockAgentOnMobile, (req, res) => {
                             recentLinks: recentLinks || [],
                             recoveryCode: recoveryCode,
                             recoveryCodeSet: recoveryCodeSet,
-                            qualityReviews: qualityRows || [],
                             eod: eod
                         });
                         // EOD report button: agents on their own page, plus manager/owner
                         // when viewing an agent page (owner's order, 2026-11-30).
                         renderAgentPage(ownPage || loggedRole === 'manager' || loggedRole === 'owner' ? true : null);
-                        });
                         });
                         }); // end getBreakState
                     });
@@ -706,6 +702,29 @@ app.post('/quality-check/:linkId', requireManager, (req, res) => {
             if (err) return res.redirect(`/quality-check/${linkId}?error=` + encodeURIComponent('Could not save the review. Please try again.'));
             logAudit(req, 'quality.review', 'link', String(linkId), { score, greeting, communication, resolution });
             res.redirect('/manager?success=' + encodeURIComponent('Quality review saved for Jared.'));
+        });
+    });
+});
+
+// Quality Scores page (Jared-only test, 2026-12-10): Jared's reviews on their
+// own page, opened from the agent page kebab menu. English only.
+app.get('/quality-scores', blockAgentOnMobile, (req, res) => {
+    const { user: loggedUser, role: loggedRole } = getAuth(req);
+    if (!loggedUser || !['agent', 'manager', 'owner'].includes(loggedRole)) {
+        return res.redirect('/login');
+    }
+    if (loggedRole === 'agent' && loggedUser !== 'jared') {
+        return res.redirect(`/agent/${loggedUser}`);
+    }
+    const requestedAgent = loggedRole === 'agent' ? 'jared' : String(req.query.agent || '').trim();
+    if (requestedAgent !== 'jared') {
+        return res.redirect('/manager');
+    }
+    db.all(`SELECT q.*, l.link, l.date FROM link_quality q JOIN links l ON l.id = q.link_id WHERE q.username = 'jared' ORDER BY q.created_at DESC`, (err, rows) => {
+        const reviews = rows || [];
+        const avg = reviews.length ? (reviews.reduce((t, r) => t + (r.score || 0), 0) / reviews.length).toFixed(1) : null;
+        db.get(`SELECT full_name FROM users WHERE username = 'jared'`, (uErr, uRow) => {
+            res.render('quality-scores', { fullName: uRow ? uRow.full_name : 'Jared', reviews, avg, backHref: '/agent/jared' });
         });
     });
 });
