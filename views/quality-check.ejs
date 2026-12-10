@@ -32,34 +32,68 @@
             <a href="<%= link.link %>" target="_blank" rel="noopener noreferrer" class="inline-block mt-4 bg-indigo-600 hover:bg-indigo-500 px-4 py-2 rounded text-sm font-semibold transition">Open / Listen to Call</a>
         </div>
 
-        <form action="/quality-check/<%= link.id %>" method="POST" class="bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg space-y-4">
+        <% if (qa && qa.agent_response) { %>
+        <div class="bg-amber-500/10 p-4 sm:p-6 rounded-xl border border-amber-500/40 shadow-lg">
+            <h2 class="text-lg font-semibold mb-2 text-amber-300">Agent Response</h2>
+            <p class="text-slate-200 text-sm">&ldquo;<%= qa.agent_response %>&rdquo;</p>
+            <p class="text-xs text-slate-500 mt-2">Sent by <%= link.full_name %> on <%= new Date(qa.agent_response_at).toLocaleDateString('en-GB') %></p>
+        </div>
+        <% } %>
+
+        <form action="/quality-check/<%= link.id %>" method="POST" class="bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg space-y-5">
             <input type="hidden" name="_csrf" value="<%= csrfToken %>">
             <h2 class="text-lg font-semibold text-indigo-300">Score This Call</h2>
-            <% const opts = [1,2,3,4,5]; %>
-            <% const field = (name, label) => { %>
-                <div>
-                    <label for="<%= name %>" class="block text-sm font-semibold mb-1"><%= label %> (1–5)</label>
-                    <select id="<%= name %>" name="<%= name %>" required class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-white focus:outline-none focus:border-indigo-500">
-                        <option value="">Select a score</option>
-                        <% opts.forEach(n => { %>
-                            <option value="<%= n %>" <%= qa && qa[name] === n ? 'selected' : '' %>><%= n %></option>
-                        <% }) %>
-                    </select>
+            <p class="text-xs text-slate-500 -mt-3">5 steps &middot; 20 marks each &middot; total 100</p>
+            <% const steps = [
+                { key: 'greeting', label: '1. Greeting &amp; Introduction' },
+                { key: 'script', label: '2. Script &amp; Process Followed' },
+                { key: 'communication', label: '3. Communication &amp; Tone' },
+                { key: 'resolution', label: '4. Resolution &amp; Accuracy' },
+                { key: 'closing', label: '5. Closing &amp; Professionalism' }
+            ]; %>
+            <% steps.forEach(st => { %>
+                <div class="border border-slate-700 rounded-lg p-3 space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <label for="s_<%= st.key %>" class="text-sm font-semibold"><%- st.label %></label>
+                        <span class="flex items-center gap-1 text-sm">
+                            <input type="number" id="s_<%= st.key %>" name="s_<%= st.key %>" min="0" max="20" step="1" required value="<%= qa && qa['s_' + st.key] !== null && qa['s_' + st.key] !== undefined ? qa['s_' + st.key] : '' %>" placeholder="0–20" class="step-marks w-20 bg-slate-900 border border-slate-700 rounded p-2 text-white text-center focus:outline-none focus:border-indigo-500">
+                            <span class="text-slate-500">/ 20</span>
+                        </span>
+                    </div>
+                    <textarea id="c_<%= st.key %>" name="c_<%= st.key %>" rows="2" maxlength="500" placeholder="What went wrong in this step? Tell the agent what to improve." class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-white text-sm focus:outline-none focus:border-indigo-500"><%= qa ? (qa['c_' + st.key] || '') : '' %></textarea>
                 </div>
-            <% } %>
-            <%- field('score', 'Overall Score') %>
-            <%- field('greeting', 'Greeting / Script') %>
-            <%- field('communication', 'Communication') %>
-            <%- field('resolution', 'Resolution') %>
+            <% }) %>
+            <div class="bg-slate-900 border border-slate-700 rounded-lg p-3 flex items-center justify-between">
+                <span class="text-sm font-semibold">Total</span>
+                <span class="text-sm font-bold"><span id="totalScore">&ndash;</span> / 100 &middot; <span id="totalPct">&ndash;</span>%</span>
+            </div>
             <div>
-                <label for="comment" class="block text-sm font-semibold mb-1">Comment</label>
-                <textarea id="comment" name="comment" rows="3" maxlength="500" placeholder="What went well? What should improve?" class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-white focus:outline-none focus:border-indigo-500"><%= qa ? qa.comment : '' %></textarea>
+                <label for="comment" class="block text-sm font-semibold mb-1">Overall Comment</label>
+                <textarea id="comment" name="comment" rows="3" maxlength="500" placeholder="Overall feedback for this call." class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-white focus:outline-none focus:border-indigo-500"><%= qa ? qa.comment : '' %></textarea>
             </div>
             <button type="submit" class="w-full bg-emerald-600 hover:bg-emerald-500 py-2.5 rounded font-semibold transition text-sm">Save Review</button>
             <% if (qa) { %>
                 <p class="text-xs text-slate-500 text-center">Already reviewed by <%= qa.reviewer %>. Saving again will update this review.</p>
             <% } %>
         </form>
+        <script>
+            (function () {
+                var inputs = document.querySelectorAll('.step-marks');
+                var totalEl = document.getElementById('totalScore');
+                var pctEl = document.getElementById('totalPct');
+                function update() {
+                    var total = 0, filled = 0;
+                    inputs.forEach(function (el) {
+                        var n = parseInt(el.value, 10);
+                        if (!isNaN(n)) { total += Math.max(0, Math.min(20, n)); filled++; }
+                    });
+                    totalEl.textContent = filled ? total : '–';
+                    pctEl.textContent = filled ? total : '–';
+                }
+                inputs.forEach(function (el) { el.addEventListener('input', update); });
+                update();
+            })();
+        </script>
     </div>
 </body>
 </html>

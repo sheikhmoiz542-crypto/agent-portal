@@ -171,6 +171,13 @@ db.serialize(() => {
         updated_at INTEGER
     )`);
     db.run(`CREATE INDEX IF NOT EXISTS idx_link_quality_username ON link_quality(username, created_at)`);
+    // Quality Check v2 (2026-12-10): 5 steps x 20 marks + per-step comments + agent response.
+    ['s_greeting', 's_script', 's_communication', 's_resolution', 's_closing'].forEach(c => db.run(`ALTER TABLE link_quality ADD COLUMN ${c} INTEGER`, () => {}));
+    ['c_greeting', 'c_script', 'c_communication', 'c_resolution', 'c_closing'].forEach(c => db.run(`ALTER TABLE link_quality ADD COLUMN ${c} TEXT`, () => {}));
+    db.run(`ALTER TABLE link_quality ADD COLUMN agent_response TEXT`, () => {});
+    db.run(`ALTER TABLE link_quality ADD COLUMN agent_response_at INTEGER`, () => {});
+    // Backfill old 1-5 reviews onto the 20-mark scale (x4); script/closing take the old overall score.
+    db.run(`UPDATE link_quality SET s_greeting = COALESCE(s_greeting, greeting * 4), s_script = COALESCE(s_script, score * 4), s_communication = COALESCE(s_communication, communication * 4), s_resolution = COALESCE(s_resolution, resolution * 4), s_closing = COALESCE(s_closing, score * 4) WHERE s_greeting IS NULL`, () => {});
     db.run(`CREATE TABLE IF NOT EXISTS schedules (
         username TEXT NOT NULL,
         week_start TEXT NOT NULL,
@@ -671,8 +678,19 @@ app.get('/eod-report', blockAgentOnMobile, (req, res) => {
     });
 });
 
+// Quality Check v2 (Jared-only test, 2026-12-10): 5 steps x 20 marks = 100,
+// per-step comments, agent response (reversion), percentages per call + overall.
+// Quality percentage: sum of the 5 step marks (out of 100). Old 1-5 reviews
+// fall back to overall score x 20. All labels are in English by the owner's order.
+function qualityPct(r) {
+    if (!r) return null;
+    const steps = [r.s_greeting, r.s_script, r.s_communication, r.s_resolution, r.s_closing];
+    if (steps.every(v => v === null || v === undefined)) return r.score ? r.score * 20 : null;
+    return steps.reduce((t, v) => t + (v || 0), 0);
+}
+
 // Quality Check (Jared-only test, 2026-12-10): manager/owner reviews one of
-// Jared's submitted links — listen via the link, then score 1-5 + comment.
+// Jared's submitted links — listen via the link, then score + comment.
 // All labels are in English by the owner's order. One review per link.
 app.get('/quality-check/:linkId', requireManager, (req, res) => {
     const linkId = parseInt(req.params.linkId, 10);
@@ -689,18 +707,24 @@ app.post('/quality-check/:linkId', requireManager, (req, res) => {
     const { user: reviewer } = getAuth(req);
     const linkId = parseInt(req.params.linkId, 10);
     if (!linkId) return res.redirect('/manager?error=' + encodeURIComponent('Invalid link.'));
-    const num = (v) => { const n = parseInt(v, 10); return (n >= 1 && n <= 5) ? n : null; };
-    const score = num(req.body.score), greeting = num(req.body.greeting), communication = num(req.body.communication), resolution = num(req.body.resolution);
-    const comment = String(req.body.comment || '').trim().slice(0, 500);
-    if (!score || !greeting || !communication || !resolution) {
-        return res.redirect(`/quality-check/${linkId}?error=` + encodeURIComponent('Please give a score from 1 to 5 for every category.'));
+    const num20 = (v) => { const n = parseInt(v, 10); return (Number.isInteger(n) && n >= 0 && n <= 20) ? n : null; };
+    const s = { greeting: num20(req.body.s_greeting), script: num20(req.body.s_script), communication: num20(req.body.s_communication), resolution: num20(req.body.s_resolution), closing: num20(req.body.s_closing) };
+    const cmt = (v) => String(v || '').trim().slice(0, 500);
+    const c = { greeting: cmt(req.body.c_greeting), script: cmt(req.body.c_script), communication: cmt(req.body.c_communication), resolution: cmt(req.body.c_resolution), closing: cmt(req.body.c_closing) };
+    const comment = cmt(req.body.comment);
+    if (Object.values(s).some(v => v === null)) {
+        return res.redirect(`/quality-check/${linkId}?error=` + encodeURIComponent('Please give marks from 0 to 20 for all 5 steps.'));
     }
+    const total = s.greeting + s.script + s.communication + s.resolution + s.closing;
     db.get(`SELECT * FROM links WHERE id = ? AND username = 'jared'`, [linkId], (err, link) => {
         if (!link) return res.redirect('/manager?error=' + encodeURIComponent('Quality Check is only available for Jared during the test.'));
         const now = Date.now();
-        db.run(`INSERT INTO link_quality (link_id, username, reviewer, score, greeting, communication, resolution, comment, created_at, updated_at) VALUES (?, 'jared', ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(link_id) DO UPDATE SET reviewer=excluded.reviewer, score=excluded.score, greeting=excluded.greeting, communication=excluded.communication, resolution=excluded.resolution, comment=excluded.comment, updated_at=excluded.updated_at`, [linkId, reviewer, score, greeting, communication, resolution, comment, now, now], (err) => {
+        // Legacy 1-5 columns kept in sync (rounded) for older reads.
+        const legacy = (v) => Math.min(5, Math.max(1, Math.round(v / 4)));
+        const legacyTotal = Math.min(5, Math.max(1, Math.round(total / 20)));
+        db.run(`INSERT INTO link_quality (link_id, username, reviewer, score, greeting, communication, resolution, comment, s_greeting, s_script, s_communication, s_resolution, s_closing, c_greeting, c_script, c_communication, c_resolution, c_closing, created_at, updated_at) VALUES (?, 'jared', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(link_id) DO UPDATE SET reviewer=excluded.reviewer, score=excluded.score, greeting=excluded.greeting, communication=excluded.communication, resolution=excluded.resolution, comment=excluded.comment, s_greeting=excluded.s_greeting, s_script=excluded.s_script, s_communication=excluded.s_communication, s_resolution=excluded.s_resolution, s_closing=excluded.s_closing, c_greeting=excluded.c_greeting, c_script=excluded.c_script, c_communication=excluded.c_communication, c_resolution=excluded.c_resolution, c_closing=excluded.c_closing, updated_at=excluded.updated_at`, [linkId, reviewer, legacyTotal, legacy(s.greeting), legacy(s.communication), legacy(s.resolution), comment, s.greeting, s.script, s.communication, s.resolution, s.closing, c.greeting, c.script, c.communication, c.resolution, c.closing, now, now], (err) => {
             if (err) return res.redirect(`/quality-check/${linkId}?error=` + encodeURIComponent('Could not save the review. Please try again.'));
-            logAudit(req, 'quality.review', 'link', String(linkId), { score, greeting, communication, resolution });
+            logAudit(req, 'quality.review', 'link', String(linkId), { total, pct: total });
             res.redirect('/manager?success=' + encodeURIComponent('Quality review saved for Jared.'));
         });
     });
@@ -721,10 +745,32 @@ app.get('/quality-scores', blockAgentOnMobile, (req, res) => {
         return res.redirect('/manager');
     }
     db.all(`SELECT q.*, l.link, l.date FROM link_quality q JOIN links l ON l.id = q.link_id WHERE q.username = 'jared' ORDER BY q.created_at DESC`, (err, rows) => {
-        const reviews = rows || [];
-        const avg = reviews.length ? (reviews.reduce((t, r) => t + (r.score || 0), 0) / reviews.length).toFixed(1) : null;
+        const reviews = (rows || []).map(r => ({ ...r, pct: qualityPct(r) }));
+        const pcts = reviews.map(r => r.pct).filter(p => p !== null);
+        const avgPct = pcts.length ? (pcts.reduce((a, b) => a + b, 0) / pcts.length) : null;
+        const avgPctStr = avgPct === null ? null : (Number.isInteger(avgPct) ? String(avgPct) : avgPct.toFixed(1));
         db.get(`SELECT full_name FROM users WHERE username = 'jared'`, (uErr, uRow) => {
-            res.render('quality-scores', { fullName: uRow ? uRow.full_name : 'Jared', reviews, avg, backHref: '/agent/jared' });
+            res.render('quality-scores', { fullName: uRow ? uRow.full_name : 'Jared', reviews, avgPct: avgPctStr, backHref: '/agent/jared', canRespond: loggedRole === 'agent' && loggedUser === 'jared', error: req.query.error || null, success: req.query.success || null });
+        });
+    });
+});
+
+// Agent response (reversion) to a quality review — Jared only, his own reviews.
+// One response per review; sending again updates it. Manager/owner read it on
+// the review page and the scores page.
+app.post('/quality-response/:reviewId', blockAgentOnMobile, (req, res) => {
+    const { user: loggedUser, role: loggedRole } = getAuth(req);
+    if (!loggedUser || loggedRole !== 'agent' || loggedUser !== 'jared') return res.redirect('/login');
+    const reviewId = parseInt(req.params.reviewId, 10);
+    const response = String(req.body.response || '').trim().slice(0, 1000);
+    if (!reviewId || !response) return res.redirect('/quality-scores?error=' + encodeURIComponent('Please write your response first.'));
+    db.get(`SELECT * FROM link_quality WHERE id = ? AND username = 'jared'`, [reviewId], (err, qa) => {
+        if (!qa) return res.redirect('/quality-scores?error=' + encodeURIComponent('Review not found.'));
+        const now = Date.now();
+        db.run(`UPDATE link_quality SET agent_response = ?, agent_response_at = ?, updated_at = ? WHERE id = ?`, [response, now, now, reviewId], (err) => {
+            if (err) return res.redirect('/quality-scores?error=' + encodeURIComponent('Could not send your response. Please try again.'));
+            logAudit(req, 'quality.response', 'link', String(qa.link_id), { reviewId });
+            res.redirect('/quality-scores?success=' + encodeURIComponent('Your response has been sent.'));
         });
     });
 });
@@ -1103,9 +1149,9 @@ app.get('/manager', requireManager, (req, res) => {
                                                                 detailsStr: r.details || ''
                                                             }));
                                                             // Quality Check (Jared-only test): reviewed score per link id.
-                                                            db.all(`SELECT link_id, score FROM link_quality`, (err, qRows) => {
+                                                            db.all(`SELECT link_id, score, s_greeting, s_script, s_communication, s_resolution, s_closing FROM link_quality`, (err, qRows) => {
                                                             const qualityByLink = {};
-                                                            (qRows || []).forEach(r => { qualityByLink[r.link_id] = r.score; });
+                                                            (qRows || []).forEach(r => { const p = qualityPct(r); if (p !== null) qualityByLink[r.link_id] = p; });
                                                             res.render('manager', {
                                                                 links: filteredLinks || [],
                                                                 filteredTotal,
