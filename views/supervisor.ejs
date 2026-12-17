@@ -136,26 +136,22 @@
                 <% agents.forEach(agent => { %>
                     <% const ws = weekSchedules[agent.username] || {}; %>
                     <% const dayNames = {mon:'Mon',tue:'Tue',wed:'Wed',thu:'Thu',fri:'Fri',sat:'Sat',sun:'Sun'}; %>
-                    <% const locked = lockedUsername && lockedUsername === agent.username; %>
                     <div class="bg-slate-900 p-4 rounded-lg border border-slate-800 space-y-3" data-sched-agent="<%= agent.username %>">
                         <div class="flex items-center gap-3 min-w-0">
                             <div class="w-9 h-9 rounded-full bg-indigo-600/25 text-indigo-300 flex items-center justify-center font-bold text-sm shrink-0"><%= agent.full_name.charAt(0).toUpperCase() %></div>
                             <div class="min-w-0 flex-1">
                                 <div class="font-bold text-slate-100 truncate"><%= agent.full_name %> <span class="text-slate-500 font-normal text-xs">@<%= agent.username %></span>
                                     <% if (agent.is_supervisor === 1) { %><span class="bg-violet-600/25 text-violet-300 px-2 py-0.5 rounded text-[11px] font-bold ml-1">Supervisor</span><% } %>
-                                    <% if (locked) { %><span class="bg-slate-700 text-slate-300 px-2 py-0.5 rounded text-[11px] font-bold ml-1">Your schedule (locked)</span><% } %>
                                 </div>
                             </div>
                             <span class="text-xs font-semibold" data-save-status></span>
-                            <% if (!locked) { %>
-                                <button type="button" onclick="saveSupervisorSchedule(this)" class="shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition">Save</button>
-                            <% } %>
+                            <button type="button" onclick="saveSupervisorSchedule(this)" class="shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition">Save</button>
                         </div>
                         <div class="grid grid-cols-2 md:grid-cols-7 gap-2 text-xs">
                             <% Object.keys(dayNames).forEach(d => { %>
                                 <div>
                                     <label class="block text-slate-400 mb-1"><%= dayNames[d] %></label>
-                                    <input type="text" data-day="<%= d %>" value="<%= ws[d] || '' %>"<%= locked ? ' disabled' : '' %> class="w-full bg-slate-800 border border-slate-700 rounded p-1 text-center text-white<%= locked ? ' opacity-50 cursor-not-allowed' : '' %>">
+                                    <input type="text" data-day="<%= d %>" value="<%= ws[d] || '' %>" class="w-full bg-slate-800 border border-slate-700 rounded p-1 text-center text-white">
                                 </div>
                             <% }) %>
                         </div>

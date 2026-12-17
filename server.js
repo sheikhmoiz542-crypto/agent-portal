@@ -126,7 +126,7 @@ db.serialize(() => {
     db.run(`ALTER TABLE users ADD COLUMN deleted_by TEXT`, () => {});
     // Supervisor access flag (2026-12-17): an agent with this flag keeps the
     // normal agent portal and additionally gets the limited Supervisor Portal
-    // (today's team links/counts + weekly schedule editor, own schedule locked).
+    // (today's team links/counts + weekly schedule editor, incl. his own schedule).
     // Default off for everyone; owner toggles it per agent.
     db.run(`ALTER TABLE users ADD COLUMN is_supervisor INTEGER DEFAULT 0`, () => {});
     db.run(`CREATE TABLE IF NOT EXISTS audit_log (
@@ -1344,7 +1344,6 @@ app.get('/supervisor', blockAgentOnMobile, requireSupervisor, (req, res) => {
                     prevWeek: addDaysStr(selectedWeek, -7),
                     nextWeek: addDaysStr(selectedWeek, 7),
                     weekSchedules,
-                    lockedUsername: isAgentActor ? auth.user : null,
                     backHref: isAgentActor ? `/agent/${auth.user}` : '/manager',
                     backLabel: isAgentActor ? 'Back to Agent Portal' : 'Back to Manager Portal',
                     success: req.query.success || null,
@@ -1365,16 +1364,13 @@ app.get('/api/supervisor-live', requireSupervisor, (req, res) => {
 });
 
 // Save ONE agent's schedule for one week (supervisor version of the manager
-// AJAX save). A supervisor agent can never save his OWN schedule.
+// AJAX save). The supervisor may also update his own schedule.
 app.post('/api/supervisor/save-agent-schedule', blockAgentOnMobile, requireSupervisor, (req, res) => {
     const auth = getAuth(req);
     const username = (req.body.username || '').trim();
     const rawWeek = (req.body.week || '').trim();
     if (!username || !/^\d{4}-\d{2}-\d{2}$/.test(rawWeek)) {
         return res.status(400).json({ ok: false, error: 'bad input' });
-    }
-    if (auth.role === 'agent' && username === auth.user) {
-        return res.status(403).json({ ok: false, error: 'You cannot update your own schedule.' });
     }
     const weekStart = normalizeWeekStartStr(rawWeek);
     const validated = validateScheduleDays(req.body);
