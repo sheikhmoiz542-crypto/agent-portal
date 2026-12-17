@@ -122,7 +122,7 @@
         <!-- Weekly schedule editor -->
         <div class="bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg">
             <h2 class="text-lg font-semibold text-indigo-300">Weekly Schedule</h2>
-            <p class="text-xs text-slate-500 mb-4">Enter a timing (17:00 - 02:00), OFF, or a leave/note (Casual Leave, Emergency Leave, or your own note). Save one agent at a time.</p>
+            <p class="text-xs text-slate-500 mb-4">Enter a timing (17:00 - 02:00), OFF, or a leave/note (Casual Leave, Emergency Leave, or your own note). Save one agent at a time, or use <span class="text-slate-300 font-semibold">Save All Schedules</span> to save every agent together.</p>
             <datalist id="scheduleCellOptions">
                 <option value="OFF"></option>
                 <option value="Casual Leave"></option>
@@ -141,6 +141,8 @@
                 <a href="/supervisor<%= selectedAgent ? '?agent=' + selectedAgent : '' %>" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition">This Week</a>
                 <a href="/supervisor?week=<%= nextWeek %><%= selectedAgent ? '&agent=' + selectedAgent : '' %>" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition">Next Week &rsaquo;</a>
                 <span class="flex-1"></span>
+                <span class="text-xs font-semibold" data-save-all-status></span>
+                <button type="button" onclick="saveAllSupervisorSchedules(this)" <%= isPastWeek ? 'disabled' : '' %> class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition<%= isPastWeek ? ' opacity-40 cursor-not-allowed' : '' %>">Save All Schedules</button>
                 <form action="/supervisor/add-week" method="POST" class="inline"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
                     <button type="submit" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition">+ Add Week</button>
                 </form>
@@ -173,6 +175,8 @@
                     </div>
                 <% }) %>
             </div>
+            <button type="button" onclick="saveAllSupervisorSchedules(this)" <%= isPastWeek ? 'disabled' : '' %> class="mt-4 w-full bg-indigo-600 hover:bg-indigo-500 px-6 py-2.5 rounded font-semibold transition<%= isPastWeek ? ' opacity-40 cursor-not-allowed' : '' %>">Save All Schedules &mdash; <%= weekLabel %></button>
+            <p class="text-xs font-semibold mt-2 text-center" data-save-all-status></p>
         </div>
 
         <a href="<%= backHref %>" class="inline-block bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded text-sm font-semibold transition">&larr; <%= backLabel %></a>
@@ -209,6 +213,45 @@
               .catch(function () {
                 btn.disabled = false;
                 if (status) { status.textContent = 'Save failed'; status.className = 'text-xs font-semibold text-red-300'; }
+              });
+        };
+
+        window.saveAllSupervisorSchedules = function (btn) {
+            var schedules = {};
+            document.querySelectorAll('[data-sched-agent]').forEach(function (box) {
+                var days = {};
+                box.querySelectorAll('input[data-day]').forEach(function (inp) {
+                    days[inp.getAttribute('data-day')] = inp.value;
+                });
+                schedules[box.getAttribute('data-sched-agent')] = days;
+            });
+            var buttons = document.querySelectorAll('button[onclick^="saveAllSupervisorSchedules"]');
+            var statuses = document.querySelectorAll('[data-save-all-status]');
+            function setStatus(text, cls) {
+                statuses.forEach(function (s) { s.textContent = text; s.className = cls; });
+            }
+            buttons.forEach(function (b) { b.disabled = true; });
+            setStatus('Saving all schedules...', 'text-xs font-semibold text-slate-400');
+            fetch('/api/supervisor/save-all-schedules', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-csrf-token': csrf },
+                body: JSON.stringify({ week: selectedWeek, schedules: schedules })
+            }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok && j.ok, error: j.error }; }); })
+              .then(function (res) {
+                buttons.forEach(function (b) { b.disabled = false; });
+                if (res.ok) {
+                    setStatus('All schedules saved ✓', 'text-xs font-semibold text-emerald-300');
+                    document.querySelectorAll('[data-save-status]').forEach(function (s) {
+                        s.textContent = 'Saved';
+                        s.className = 'text-xs font-semibold text-emerald-300';
+                    });
+                } else {
+                    setStatus(res.error || 'Save failed. Nothing was saved.', 'text-xs font-semibold text-red-300');
+                }
+              })
+              .catch(function () {
+                buttons.forEach(function (b) { b.disabled = false; });
+                setStatus('Save failed. Please try again.', 'text-xs font-semibold text-red-300');
               });
         };
 

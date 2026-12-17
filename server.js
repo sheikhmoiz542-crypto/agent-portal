@@ -1407,6 +1407,93 @@ app.post('/api/supervisor/save-agent-schedule', blockAgentOnMobile, requireSuper
     });
 });
 
+// Save ALL active agents' schedules for one week in one click (supervisor
+// "Save All Schedules"). Body (JSON): week, schedules { username: {mon..sun} }.
+// Every agent/cell is validated before anything is written: one invalid cell
+// (or an unknown/inactive/missing agent) saves NOTHING. Writes run in a single
+// transaction, including agents with no existing row that week (inserted with
+// the displayed values). Past weeks are locked, same as the per-agent save.
+// Audit: one schedule.agent_update per agent whose row actually changed
+// (source 'supervisor', saveAll: true); unchanged agents are not re-audited.
+app.post('/api/supervisor/save-all-schedules', blockAgentOnMobile, requireSupervisor, (req, res) => {
+    const rawWeek = String((req.body && req.body.week) || '').trim();
+    const schedules = (req.body && req.body.schedules) || null;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawWeek) || !schedules || typeof schedules !== 'object' || Array.isArray(schedules)) {
+        return res.status(400).json({ ok: false, error: 'bad input' });
+    }
+    const weekStart = normalizeWeekStartStr(rawWeek);
+    if (weekStart < getWeekStart(new Date())) {
+        return res.status(403).json({ ok: false, error: 'Past week schedule cannot be changed.' });
+    }
+    db.all(`SELECT username, full_name FROM users WHERE role = 'agent' AND COALESCE(active,1) = 1 ORDER BY full_name`, (err, agentRows) => {
+        if (err) return res.status(500).json({ ok: false, error: 'Save failed. Please try again.' });
+        const agents = agentRows || [];
+        const active = new Map(agents.map(a => [a.username, a]));
+        for (const un of Object.keys(schedules)) {
+            if (!active.has(un)) {
+                return res.status(400).json({ ok: false, error: `Unknown or inactive agent: ${un}. Nothing was saved.` });
+            }
+        }
+        const dayLabels = { mon: 'Mon', tue: 'Tue', wed: 'Wed', thu: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun' };
+        const normalizedByUser = {};
+        for (const a of agents) {
+            if (!schedules[a.username] || typeof schedules[a.username] !== 'object') {
+                return res.status(400).json({ ok: false, error: `Missing schedule for ${a.full_name}. Nothing was saved.` });
+            }
+            const validated = validateScheduleDays(schedules[a.username]);
+            if (validated.error) {
+                const dayKey = Object.keys(dayLabels).find(d => validated.error.includes(`for ${d}:`));
+                const where = dayKey ? `${a.full_name} (${dayLabels[dayKey]})` : a.full_name;
+                return res.status(400).json({ ok: false, error: `${where}: ${validated.error} Nothing was saved.` });
+            }
+            normalizedByUser[a.username] = validated.days;
+        }
+        db.all(`SELECT username, mon, tue, wed, thu, fri, sat, sun FROM schedules WHERE week_start = ?`, [weekStart], (bErr, beforeRows) => {
+            if (bErr) return res.status(500).json({ ok: false, error: 'Save failed. Please try again.' });
+            const beforeByUser = {};
+            (beforeRows || []).forEach(r => { beforeByUser[r.username] = r; });
+            const isCurrentWeek = weekStart === getWeekStart(new Date());
+            const changed = [];
+            db.run('BEGIN IMMEDIATE', (beginErr) => {
+                if (beginErr) return res.status(500).json({ ok: false, error: 'Save failed. Please try again.' });
+                const rollback = () => db.run('ROLLBACK', () =>
+                    res.status(500).json({ ok: false, error: 'Save failed. Please try again.' }));
+                let i = 0;
+                const next = () => {
+                    if (i >= agents.length) {
+                        return db.run('COMMIT', (commitErr) => {
+                            if (commitErr) return rollback();
+                            changed.forEach(c => logAudit(req, 'schedule.agent_update', 'user', c.username,
+                                { week: weekStart, before: c.before, after: c.after, source: 'supervisor', saveAll: true }));
+                            res.json({ ok: true, saved: agents.length, changed: changed.length });
+                        });
+                    }
+                    const a = agents[i++];
+                    const d = normalizedByUser[a.username];
+                    const days = [d.mon, d.tue, d.wed, d.thu, d.fri, d.sat, d.sun];
+                    const before = beforeByUser[a.username] || null;
+                    const beforeDays = before ? [before.mon, before.tue, before.wed, before.thu, before.fri, before.sat, before.sun] : null;
+                    if (!beforeDays || beforeDays.some((v, idx) => v !== days[idx])) {
+                        changed.push({ username: a.username, before: before || null, after: d });
+                    }
+                    db.run(`INSERT OR REPLACE INTO schedules (username, week_start, mon, tue, wed, thu, fri, sat, sun)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        [a.username, weekStart, ...days], (err) => {
+                            if (err) return rollback();
+                            if (isCurrentWeek) {
+                                db.run(`UPDATE users SET mon = ?, tue = ?, wed = ?, thu = ?, fri = ?, sat = ?, sun = ? WHERE username = ?`,
+                                    [...days, a.username], (uErr) => uErr ? rollback() : next());
+                            } else {
+                                next();
+                            }
+                        });
+                };
+                next();
+            });
+        });
+    });
+});
+
 // Add the next schedule week from the supervisor page (same copy-forward
 // behaviour as the manager page, audit-logged with source 'supervisor').
 app.post('/supervisor/add-week', blockAgentOnMobile, requireSupervisor, (req, res) => {
