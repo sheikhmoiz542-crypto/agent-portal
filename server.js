@@ -1346,6 +1346,7 @@ app.get('/supervisor', blockAgentOnMobile, requireSupervisor, (req, res) => {
                     selectedWeek,
                     weekLabel: formatWeekLabel(selectedWeek),
                     isCurrentWeek: selectedWeek === curWeek,
+                    isPastWeek: selectedWeek < curWeek,
                     prevWeek: addDaysStr(selectedWeek, -7),
                     nextWeek: addDaysStr(selectedWeek, 7),
                     weekSchedules,
@@ -1369,7 +1370,9 @@ app.get('/api/supervisor-live', requireSupervisor, (req, res) => {
 });
 
 // Save ONE agent's schedule for one week (supervisor version of the manager
-// AJAX save). The supervisor may also update his own schedule.
+// AJAX save). The supervisor may also update his own schedule. A past week's
+// schedule is locked here — it cannot be changed from the Supervisor Portal
+// (the Manager Portal's own editing is unaffected).
 app.post('/api/supervisor/save-agent-schedule', blockAgentOnMobile, requireSupervisor, (req, res) => {
     const auth = getAuth(req);
     const username = (req.body.username || '').trim();
@@ -1378,6 +1381,9 @@ app.post('/api/supervisor/save-agent-schedule', blockAgentOnMobile, requireSuper
         return res.status(400).json({ ok: false, error: 'bad input' });
     }
     const weekStart = normalizeWeekStartStr(rawWeek);
+    if (weekStart < getWeekStart(new Date())) {
+        return res.status(403).json({ ok: false, error: 'Past week schedule cannot be changed.' });
+    }
     const validated = validateScheduleDays(req.body);
     if (validated.error) return res.status(400).json({ ok: false, error: validated.error });
     db.get(`SELECT username FROM users WHERE username = ? AND role = 'agent' AND COALESCE(active,1) = 1`, [username], (err, row) => {

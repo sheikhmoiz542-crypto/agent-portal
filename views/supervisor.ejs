@@ -123,10 +123,13 @@
         <div class="bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg">
             <h2 class="text-lg font-semibold text-indigo-300">Weekly Schedule</h2>
             <p class="text-xs text-slate-500 mb-4">Use OFF or HH:MM - HH:MM for each day. Save one agent at a time.</p>
+            <% if (isPastWeek) { %>
+                <div class="mb-4 px-3 py-2 rounded-lg bg-amber-600/15 border border-amber-600/40 text-amber-300 text-xs font-semibold">Past week — schedule is locked and cannot be changed.</div>
+            <% } %>
 
             <div class="flex flex-wrap gap-2 mb-4 items-center">
                 <a href="/supervisor?week=<%= prevWeek %><%= selectedAgent ? '&agent=' + selectedAgent : '' %>" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition">&lsaquo; Prev Week</a>
-                <span class="px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 text-white"><%= weekLabel %><%= isCurrentWeek ? ' (Current)' : '' %></span>
+                <span class="px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 text-white"><%= weekLabel %><%= isCurrentWeek ? ' (Current)' : (isPastWeek ? ' (Past)' : '') %></span>
                 <a href="/supervisor<%= selectedAgent ? '?agent=' + selectedAgent : '' %>" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition">This Week</a>
                 <a href="/supervisor?week=<%= nextWeek %><%= selectedAgent ? '&agent=' + selectedAgent : '' %>" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition">Next Week &rsaquo;</a>
                 <span class="flex-1"></span>
@@ -148,13 +151,13 @@
                                 </div>
                             </div>
                             <span class="text-xs font-semibold" data-save-status></span>
-                            <button type="button" onclick="saveSupervisorSchedule(this)" class="shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition">Save</button>
+                            <button type="button" onclick="saveSupervisorSchedule(this)" <%= isPastWeek ? 'disabled' : '' %> class="shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition<%= isPastWeek ? ' opacity-40 cursor-not-allowed' : '' %>">Save</button>
                         </div>
                         <div class="grid grid-cols-2 md:grid-cols-7 gap-2 text-xs">
                             <% Object.keys(dayNames).forEach(d => { %>
                                 <div>
                                     <label class="block text-slate-400 mb-1"><%= dayNames[d] %></label>
-                                    <input type="text" data-day="<%= d %>" value="<%= ws[d] || '' %>" class="w-full bg-slate-800 border border-slate-700 rounded p-1 text-center text-white">
+                                    <input type="text" data-day="<%= d %>" value="<%= ws[d] || '' %>" <%= isPastWeek ? 'disabled' : '' %> class="w-full bg-slate-800 border border-slate-700 rounded p-1 text-center text-white<%= isPastWeek ? ' opacity-50 cursor-not-allowed' : '' %>">
                                 </div>
                             <% }) %>
                         </div>
