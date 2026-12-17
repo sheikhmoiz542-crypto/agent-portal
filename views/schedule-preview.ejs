@@ -61,7 +61,8 @@
                         <tr class="border-b border-slate-750 hover:bg-slate-750/50">
                             <td class="p-3 font-bold text-indigo-300 whitespace-nowrap"><%= agent.full_name %></td>
                             <% days.forEach(d => { %>
-                                <td class="p-3 text-center <%= agent[d] === 'OFF' ? 'text-slate-600' : 'text-slate-200 font-medium' %>"><%= agent[d] %></td>
+                                <% const _timed = /^\d{2}:\d{2} - \d{2}:\d{2}$/.test(agent[d] || ''); %>
+                                <td class="p-3 text-center <%= agent[d] === 'OFF' ? 'text-slate-600' : 'text-slate-200 font-medium' %>"><% if (agent[d] && agent[d] !== 'OFF' && !_timed) { %><span class="bg-amber-500/20 text-amber-300 border border-amber-600/40 px-2 py-0.5 rounded text-xs font-bold whitespace-nowrap"><%= agent[d] %></span><% } else { %><%= agent[d] %><% } %></td>
                             <% }) %>
                         </tr>
                     <% }) %>
@@ -70,7 +71,7 @@
                     <tr class="bg-indigo-950/60 border-t-2 border-indigo-500">
                         <td class="p-3 font-bold text-indigo-300 whitespace-nowrap">Agents on Shift</td>
                         <% days.forEach(d => { %>
-                            <% const onShift = agents.filter(a => a[d] && a[d] !== 'OFF').length; %>
+                            <% const onShift = agents.filter(a => /^\d{2}:\d{2} - \d{2}:\d{2}$/.test(a[d] || '')).length; %>
                             <td class="p-3 text-center font-bold <%= onShift > 0 ? 'text-indigo-200' : 'text-slate-600' %>"><%= onShift %></td>
                         <% }) %>
                     </tr>

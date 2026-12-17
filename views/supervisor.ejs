@@ -122,7 +122,15 @@
         <!-- Weekly schedule editor -->
         <div class="bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg">
             <h2 class="text-lg font-semibold text-indigo-300">Weekly Schedule</h2>
-            <p class="text-xs text-slate-500 mb-4">Use OFF or HH:MM - HH:MM for each day. Save one agent at a time.</p>
+            <p class="text-xs text-slate-500 mb-4">Enter a timing (17:00 - 02:00), OFF, or a leave/note (Casual Leave, Emergency Leave, or your own note). Save one agent at a time.</p>
+            <datalist id="scheduleCellOptions">
+                <option value="OFF"></option>
+                <option value="Casual Leave"></option>
+                <option value="Emergency Leave"></option>
+                <option value="Sick Leave"></option>
+                <option value="Annual Leave"></option>
+            </datalist>
+            
             <% if (isPastWeek) { %>
                 <div class="mb-4 px-3 py-2 rounded-lg bg-amber-600/15 border border-amber-600/40 text-amber-300 text-xs font-semibold">Past week — schedule is locked and cannot be changed.</div>
             <% } %>
@@ -157,7 +165,8 @@
                             <% Object.keys(dayNames).forEach(d => { %>
                                 <div>
                                     <label class="block text-slate-400 mb-1"><%= dayNames[d] %></label>
-                                    <input type="text" data-day="<%= d %>" value="<%= ws[d] || '' %>" <%= isPastWeek ? 'disabled' : '' %> class="w-full bg-slate-800 border border-slate-700 rounded p-1 text-center text-white<%= isPastWeek ? ' opacity-50 cursor-not-allowed' : '' %>">
+                                    <% const _note = ws[d] && ws[d] !== 'OFF' && !/^\d{2}:\d{2} - \d{2}:\d{2}$/.test(ws[d]); %>
+                                    <input type="text" data-day="<%= d %>" list="scheduleCellOptions" maxlength="30" value="<%= ws[d] || '' %>" <%= isPastWeek ? 'disabled' : '' %> class="w-full bg-slate-800 border <%= _note ? 'border-amber-600/60 text-amber-300 font-semibold' : 'border-slate-700 text-white' %> rounded p-1 text-center<%= isPastWeek ? ' opacity-50 cursor-not-allowed' : '' %>">
                                 </div>
                             <% }) %>
                         </div>

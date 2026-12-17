@@ -289,7 +289,8 @@
                     <% daysMap.forEach(d => { %>
                         <div class="p-2.5 rounded flex justify-between items-center border <%= todayDayKey === d.key ? 'bg-indigo-600/20 border-indigo-500 text-white font-bold' : 'bg-slate-900 border-slate-750 text-slate-300' %>">
                             <span><%= d.label %> <%= todayDayKey === d.key ? '(Today)' : '' %></span>
-                            <span class="<%= todayDayKey === d.key ? 'text-indigo-400' : 'text-slate-400' %>"><%= mySchedule[d.key] || 'OFF' %></span>
+                            <% const _cell = mySchedule[d.key] || 'OFF'; const _note = _cell !== 'OFF' && !/^\d{2}:\d{2} - \d{2}:\d{2}$/.test(_cell); %>
+                            <% if (_note) { %><span class="bg-amber-500/20 text-amber-300 border border-amber-600/40 px-2 py-0.5 rounded text-[11px] font-bold"><%= _cell %></span><% } else { %><span class="<%= todayDayKey === d.key ? 'text-indigo-400' : 'text-slate-400' %>"><%= _cell %></span><% } %>
                         </div>
                     <% }) %>
                 </div>

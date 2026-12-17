@@ -56,3 +56,37 @@ test('shift key changes at shift end and progress reports state', () => {
     assert.match(u.getAgentShiftKey(schedFor, gap), /^ended:/);
     assert.equal(u.getShiftProgressInfo(() => 'OFF', gap).state, 'off');
 });
+
+test('schedule validation accepts leave presets and custom notes', () => {
+    assert.equal(u.normalizeScheduleCell('casual leave'), 'Casual Leave');
+    assert.equal(u.normalizeScheduleCell('EMERGENCY   LEAVE'), 'Emergency Leave');
+    assert.equal(u.normalizeScheduleCell(' Sick Leave '), 'Sick Leave');
+    assert.equal(u.normalizeScheduleCell('annual leave'), 'Annual Leave');
+    assert.equal(u.normalizeScheduleCell('Half Day'), 'Half Day');
+    assert.equal(u.normalizeScheduleCell('  Family   Function '), 'Family Function');
+    assert.equal(u.normalizeScheduleCell('Training'), 'Training');
+    const ok = u.validateScheduleDays({ mon: 'Casual Leave', tue: 'Half Day', wed: '17:00 - 02:00', thu: 'OFF', fri: 'OFF', sat: 'OFF', sun: 'OFF' });
+    assert.equal(ok.days.mon, 'Casual Leave');
+    assert.equal(ok.days.tue, 'Half Day');
+});
+
+test('schedule validation rejects malformed timings and unsafe notes', () => {
+    assert.equal(u.normalizeScheduleCell('17:00-25:00'), null);
+    assert.equal(u.normalizeScheduleCell('9-5'), null);
+    assert.equal(u.normalizeScheduleCell('OFF - leave'), null);
+    assert.equal(u.normalizeScheduleCell('<script>alert(1)</script>'), null);
+    assert.equal(u.normalizeScheduleCell('x'.repeat(31)), null);
+    assert.equal(u.normalizeScheduleCell(''), null);
+    assert.equal(u.normalizeScheduleCell('   '), null);
+});
+
+test('leave/note cells behave like OFF in shift logic', () => {
+    const now = new Date(2026, 11, 17, 19, 0, 0);
+    assert.equal(u.getShiftProgressInfo(() => 'Casual Leave', now).state, 'off');
+    assert.equal(u.getShiftProgressInfo(() => 'Half Day', now).state, 'off');
+    assert.match(u.getAgentShiftKey(() => 'Emergency Leave', now), /^sys:/);
+    assert.equal(new Date(u.getAgentShiftStartMs(() => 'Sick Leave', now)).getHours(), 12);
+    assert.equal(u.isTimedScheduleCell('17:00 - 02:00'), true);
+    assert.equal(u.isTimedScheduleCell('Casual Leave'), false);
+    assert.equal(u.isTimedScheduleCell('OFF'), false);
+});
