@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <script>(function(){try{document.documentElement.setAttribute('data-theme',localStorage.getItem('sd-theme')||'dark');}catch(e){document.documentElement.setAttribute('data-theme','dark');}})();</script>
+    <link rel="stylesheet" href="/theme.css?v=2">
+    <script src="/theme.js?v=2" defer></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Supervisor Portal — <%= fullName %></title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>html { color-scheme: dark; }</style>
+</head>
+<body class="bg-slate-900 text-white min-h-screen">
+    <nav class="bg-slate-800 border-b border-slate-700 px-4 sm:px-6 py-4 flex justify-between items-center">
+        <div>
+            <h1 class="text-lg sm:text-xl font-bold text-indigo-400">Supervisor Portal</h1>
+            <p class="text-xs text-slate-500 mt-0.5"><%= fullName %> &middot; Shift date: <%= shiftDate %></p>
+        </div>
+        <div class="relative">
+            <button type="button" data-kebab aria-label="Menu" title="Menu" class="kebab-btn bg-slate-700 hover:bg-slate-600 px-3 py-2 rounded text-sm font-semibold transition"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg></button>
+            <div data-kebab-menu class="hidden absolute right-0 mt-2 w-56 bg-slate-800 border border-slate-700 rounded-xl shadow-xl py-1 z-50">
+                <a href="<%= backHref %>" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition">&larr; <%= backLabel %></a>
+                <button type="button" data-theme-toggle class="theme-toggle flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition"></button>
+                <div class="border-t border-slate-700 my-1"></div>
+                <form action="/logout" method="POST"><input type="hidden" name="_csrf" value="<%= csrfToken %>"><button type="submit" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-red-400 hover:bg-slate-700 transition">Logout</button></form>
+            </div>
+        </div>
+    </nav>
+
+    <div id="supMeta" data-agent="<%= selectedAgent %>" data-week="<%= selectedWeek %>" class="hidden"></div>
+    <input type="hidden" id="csrfToken" value="<%= csrfToken %>">
+
+    <div class="max-w-7xl mx-auto p-4 sm:p-6 space-y-6">
+        <% if (success) { %>
+            <div class="bg-emerald-500/20 border border-emerald-500 text-emerald-300 p-3 rounded text-sm"><%= success %></div>
+        <% } %>
+        <% if (error) { %>
+            <div class="bg-red-500/20 border border-red-500 text-red-300 p-3 rounded text-sm"><%= error %></div>
+        <% } %>
+
+        <div class="grid grid-cols-1 lg:grid-cols-5 gap-6">
+            <!-- Today's summary -->
+            <div class="lg:col-span-2 bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg">
+                <h2 class="text-lg font-semibold text-indigo-300">Today's Summary</h2>
+                <p class="text-xs text-slate-500 mb-4">Current shift day &middot; updates automatically</p>
+                <div class="max-h-96 overflow-y-auto pr-1">
+                    <table class="w-full text-sm">
+                        <thead>
+                            <tr class="text-left text-xs uppercase tracking-wide text-slate-500 border-b border-slate-700">
+                                <th class="py-2 pr-2 font-semibold">Agent</th>
+                                <th class="py-2 px-2 font-semibold text-center">Links</th>
+                                <th class="py-2 px-2 font-semibold text-center">Follow-ups</th>
+                                <th class="py-2 pl-2 font-semibold text-center">Total</th>
+                            </tr>
+                        </thead>
+                        <tbody id="summaryBody">
+                            <% summary.forEach(r => { %>
+                                <tr class="border-b border-slate-800">
+                                    <td class="py-2 pr-2 font-semibold text-slate-100"><%= r.full_name %></td>
+                                    <td class="py-2 px-2 text-center"><span class="bg-indigo-600/25 text-indigo-300 px-2 py-0.5 rounded text-xs font-bold"><%= r.links %></span></td>
+                                    <td class="py-2 px-2 text-center"><span class="bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded text-xs font-bold"><%= r.followups %></span></td>
+                                    <td class="py-2 pl-2 text-center"><span class="bg-emerald-600/25 text-emerald-300 px-2 py-0.5 rounded text-xs font-bold"><%= r.total %></span></td>
+                                </tr>
+                            <% }) %>
+                        </tbody>
+                        <tfoot>
+                            <tr class="font-bold text-slate-100">
+                                <td class="py-2 pr-2">Team Total</td>
+                                <td class="py-2 px-2 text-center" id="teamLinks"><%= team.links %></td>
+                                <td class="py-2 px-2 text-center" id="teamFollowups"><%= team.followups %></td>
+                                <td class="py-2 pl-2 text-center" id="teamTotal"><%= team.total %></td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Submitted links today -->
+            <div class="lg:col-span-3 bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg">
+                <div class="flex flex-wrap justify-between items-center gap-3 mb-4">
+                    <div>
+                        <h2 class="text-lg font-semibold text-indigo-300">Submitted Links Today</h2>
+                        <p class="text-xs text-slate-500" id="linksCount">Showing <%= links.length %> of <%= linksTotal %> &middot; latest first</p>
+                    </div>
+                    <form action="/supervisor" method="GET" class="flex items-center gap-2">
+                        <input type="hidden" name="week" value="<%= selectedWeek %>">
+                        <label for="agentFilter" class="text-xs text-slate-400 font-semibold">Agent</label>
+                        <select id="agentFilter" name="agent" onchange="this.form.submit()" class="bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-sm text-white focus:outline-none focus:border-indigo-500">
+                            <option value="">All agents</option>
+                            <% agents.forEach(a => { %>
+                                <option value="<%= a.username %>"<%= selectedAgent === a.username ? ' selected' : '' %>><%= a.full_name %></option>
+                            <% }) %>
+                        </select>
+                    </form>
+                </div>
+                <div id="linksList" class="space-y-2 max-h-96 overflow-y-auto pr-1">
+                    <% if (!links.length) { %>
+                        <p class="text-sm text-slate-500">No links submitted yet today.</p>
+                    <% } %>
+                    <% links.forEach(l => { %>
+                        <div class="bg-slate-900 border border-slate-800 rounded-lg px-3 py-2.5">
+                            <div class="flex flex-wrap items-center gap-2 mb-1">
+                                <span class="text-sm font-bold text-slate-100"><%= l.full_name %></span>
+                                <% if (l.is_followup) { %>
+                                    <span class="bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded text-[11px] font-bold">Follow Up</span>
+                                <% } else { %>
+                                    <span class="bg-indigo-600/25 text-indigo-300 px-2 py-0.5 rounded text-[11px] font-bold">Submit</span>
+                                <% } %>
+                                <span class="text-xs text-slate-500 ml-auto"><%= l.timeStr %></span>
+                            </div>
+                            <a href="<%= l.link %>" target="_blank" rel="noopener noreferrer" class="text-indigo-400 hover:underline break-all text-sm"><%= l.link %></a>
+                        </div>
+                    <% }) %>
+                </div>
+            </div>
+        </div>
+
+        <!-- Weekly schedule editor -->
+        <div class="bg-slate-800 p-4 sm:p-6 rounded-xl border border-slate-700 shadow-lg">
+            <h2 class="text-lg font-semibold text-indigo-300">Weekly Schedule</h2>
+            <p class="text-xs text-slate-500 mb-4">Use OFF or HH:MM - HH:MM for each day. Save one agent at a time.</p>
+
+            <div class="flex flex-wrap gap-2 mb-4 items-center">
+                <a href="/supervisor?week=<%= prevWeek %><%= selectedAgent ? '&agent=' + selectedAgent : '' %>" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition">&lsaquo; Prev Week</a>
+                <span class="px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 text-white"><%= weekLabel %><%= isCurrentWeek ? ' (Current)' : '' %></span>
+                <a href="/supervisor<%= selectedAgent ? '?agent=' + selectedAgent : '' %>" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition">This Week</a>
+                <a href="/supervisor?week=<%= nextWeek %><%= selectedAgent ? '&agent=' + selectedAgent : '' %>" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition">Next Week &rsaquo;</a>
+                <span class="flex-1"></span>
+                <form action="/supervisor/add-week" method="POST" class="inline"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                    <button type="submit" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition">+ Add Week</button>
+                </form>
+            </div>
+
+            <div class="space-y-4 max-h-[32rem] overflow-y-auto pr-1">
+                <% agents.forEach(agent => { %>
+                    <% const ws = weekSchedules[agent.username] || {}; %>
+                    <% const dayNames = {mon:'Mon',tue:'Tue',wed:'Wed',thu:'Thu',fri:'Fri',sat:'Sat',sun:'Sun'}; %>
+                    <% const locked = lockedUsername && lockedUsername === agent.username; %>
+                    <div class="bg-slate-900 p-4 rounded-lg border border-slate-800 space-y-3" data-sched-agent="<%= agent.username %>">
+                        <div class="flex items-center gap-3 min-w-0">
+                            <div class="w-9 h-9 rounded-full bg-indigo-600/25 text-indigo-300 flex items-center justify-center font-bold text-sm shrink-0"><%= agent.full_name.charAt(0).toUpperCase() %></div>
+                            <div class="min-w-0 flex-1">
+                                <div class="font-bold text-slate-100 truncate"><%= agent.full_name %> <span class="text-slate-500 font-normal text-xs">@<%= agent.username %></span>
+                                    <% if (agent.is_supervisor === 1) { %><span class="bg-violet-600/25 text-violet-300 px-2 py-0.5 rounded text-[11px] font-bold ml-1">Supervisor</span><% } %>
+                                    <% if (locked) { %><span class="bg-slate-700 text-slate-300 px-2 py-0.5 rounded text-[11px] font-bold ml-1">Your schedule (locked)</span><% } %>
+                                </div>
+                            </div>
+                            <span class="text-xs font-semibold" data-save-status></span>
+                            <% if (!locked) { %>
+                                <button type="button" onclick="saveSupervisorSchedule(this)" class="shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition">Save</button>
+                            <% } %>
+                        </div>
+                        <div class="grid grid-cols-2 md:grid-cols-7 gap-2 text-xs">
+                            <% Object.keys(dayNames).forEach(d => { %>
+                                <div>
+                                    <label class="block text-slate-400 mb-1"><%= dayNames[d] %></label>
+                                    <input type="text" data-day="<%= d %>" value="<%= ws[d] || '' %>"<%= locked ? ' disabled' : '' %> class="w-full bg-slate-800 border border-slate-700 rounded p-1 text-center text-white<%= locked ? ' opacity-50 cursor-not-allowed' : '' %>">
+                                </div>
+                            <% }) %>
+                        </div>
+                    </div>
+                <% }) %>
+            </div>
+        </div>
+
+        <a href="<%= backHref %>" class="inline-block bg-slate-700 hover:bg-slate-600 px-4 py-2 rounded text-sm font-semibold transition">&larr; <%= backLabel %></a>
+    </div>
+
+    <script>
+    (function () {
+        var meta = document.getElementById('supMeta');
+        var selectedAgent = meta ? meta.getAttribute('data-agent') : '';
+        var selectedWeek = meta ? meta.getAttribute('data-week') : '';
+        var csrf = document.getElementById('csrfToken').value;
+
+        window.saveSupervisorSchedule = function (btn) {
+            var box = btn.closest('[data-sched-agent]');
+            if (!box) return;
+            var status = box.querySelector('[data-save-status]');
+            var body = { username: box.getAttribute('data-sched-agent'), week: selectedWeek };
+            box.querySelectorAll('input[data-day]').forEach(function (inp) {
+                body[inp.getAttribute('data-day')] = inp.value;
+            });
+            btn.disabled = true;
+            if (status) { status.textContent = 'Saving...'; status.className = 'text-xs font-semibold text-slate-400'; }
+            fetch('/api/supervisor/save-agent-schedule', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-csrf-token': csrf },
+                body: JSON.stringify(body)
+            }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok && j.ok, error: j.error }; }); })
+              .then(function (res) {
+                btn.disabled = false;
+                if (!status) return;
+                if (res.ok) { status.textContent = 'Saved'; status.className = 'text-xs font-semibold text-emerald-300'; }
+                else { status.textContent = res.error || 'Save failed'; status.className = 'text-xs font-semibold text-red-300'; }
+              })
+              .catch(function () {
+                btn.disabled = false;
+                if (status) { status.textContent = 'Save failed'; status.className = 'text-xs font-semibold text-red-300'; }
+              });
+        };
+
+        function badge(text, cls) {
+            var s = document.createElement('span');
+            s.className = cls;
+            s.textContent = text;
+            return s;
+        }
+        function refreshToday() {
+            if (document.hidden) return;
+            fetch('/api/supervisor-live?agent=' + encodeURIComponent(selectedAgent || ''))
+                .then(function (r) { return r.json(); })
+                .then(function (j) {
+                    if (!j || !j.ok) return;
+                    var tbody = document.getElementById('summaryBody');
+                    if (tbody) {
+                        tbody.textContent = '';
+                        (j.summary || []).forEach(function (r) {
+                            var tr = document.createElement('tr');
+                            tr.className = 'border-b border-slate-800';
+                            var name = document.createElement('td');
+                            name.className = 'py-2 pr-2 font-semibold text-slate-100';
+                            name.textContent = r.full_name;
+                            tr.appendChild(name);
+                            [[r.links, 'bg-indigo-600/25 text-indigo-300 px-2 py-0.5 rounded text-xs font-bold'],
+                             [r.followups, 'bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded text-xs font-bold'],
+                             [r.total, 'bg-emerald-600/25 text-emerald-300 px-2 py-0.5 rounded text-xs font-bold']].forEach(function (pair) {
+                                var td = document.createElement('td');
+                                td.className = 'py-2 px-2 text-center';
+                                td.appendChild(badge(String(pair[0]), pair[1]));
+                                tr.appendChild(td);
+                            });
+                            tbody.appendChild(tr);
+                        });
+                    }
+                    var tl = document.getElementById('teamLinks');
+                    var tf = document.getElementById('teamFollowups');
+                    var tt = document.getElementById('teamTotal');
+                    if (tl) tl.textContent = j.team.links;
+                    if (tf) tf.textContent = j.team.followups;
+                    if (tt) tt.textContent = j.team.total;
+
+                    var list = document.getElementById('linksList');
+                    var count = document.getElementById('linksCount');
+                    if (count) count.textContent = 'Showing ' + (j.links || []).length + ' of ' + j.linksTotal + ' · latest first';
+                    if (list) {
+                        list.textContent = '';
+                        if (!j.links || !j.links.length) {
+                            var p = document.createElement('p');
+                            p.className = 'text-sm text-slate-500';
+                            p.textContent = 'No links submitted yet today.';
+                            list.appendChild(p);
+                        }
+                        (j.links || []).forEach(function (l) {
+                            var box = document.createElement('div');
+                            box.className = 'bg-slate-900 border border-slate-800 rounded-lg px-3 py-2.5';
+                            var head = document.createElement('div');
+                            head.className = 'flex flex-wrap items-center gap-2 mb-1';
+                            var nm = document.createElement('span');
+                            nm.className = 'text-sm font-bold text-slate-100';
+                            nm.textContent = l.full_name;
+                            head.appendChild(nm);
+                            head.appendChild(badge(l.is_followup ? 'Follow Up' : 'Submit',
+                                l.is_followup ? 'bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded text-[11px] font-bold'
+                                              : 'bg-indigo-600/25 text-indigo-300 px-2 py-0.5 rounded text-[11px] font-bold'));
+                            var tm = document.createElement('span');
+                            tm.className = 'text-xs text-slate-500 ml-auto';
+                            tm.textContent = l.timeStr || '';
+                            head.appendChild(tm);
+                            box.appendChild(head);
+                            var a = document.createElement('a');
+                            a.className = 'text-indigo-400 hover:underline break-all text-sm';
+                            a.target = '_blank';
+                            a.rel = 'noopener noreferrer';
+                            a.href = l.link;
+                            a.textContent = l.link;
+                            box.appendChild(a);
+                            list.appendChild(box);
+                        });
+                    }
+                })
+                .catch(function () {});
+        }
+        setInterval(refreshToday, 15000);
+    })();
+    </script>
+</body>
+</html>

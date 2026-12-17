@@ -250,7 +250,7 @@
                         <div class="flex items-center gap-3 min-w-0">
                             <div class="w-9 h-9 rounded-full bg-indigo-600/25 text-indigo-300 flex items-center justify-center font-bold text-sm shrink-0"><%= agent.full_name.charAt(0).toUpperCase() %></div>
                             <div class="min-w-0 flex-1">
-                                <div class="font-bold text-slate-100 truncate"><%= agent.full_name %> <span class="text-slate-500 font-normal text-xs">@<%= agent.username %></span></div>
+                                <div class="font-bold text-slate-100 truncate"><%= agent.full_name %> <span class="text-slate-500 font-normal text-xs">@<%= agent.username %></span><% if (agent.is_supervisor === 1) { %> <span class="bg-violet-600/25 text-violet-300 px-2 py-0.5 rounded text-[11px] font-bold">Supervisor</span><% } %></div>
                                 <% if (agent.email) { %><div class="text-xs text-slate-500 truncate"><%= agent.email %></div><% } %>
                             </div>
                             <button type="button" onclick="saveAgentSchedule(this, '<%= agent.username %>')" title="Save only this agent's schedule (no page refresh)" class="shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 transition">Save</button>
@@ -279,6 +279,12 @@
                             <input type="hidden" name="username" value="<%= agent.username %>">
                             <button type="submit" class="bg-red-600 hover:bg-red-500 px-3 py-1.5 rounded text-xs font-semibold transition">Deactivate Agent</button>
                         </form>
+                        <% if (isOwner) { %>
+                        <form action="/toggle-supervisor" method="POST" onsubmit="return confirm('<%= agent.is_supervisor === 1 ? 'Disable' : 'Enable' %> supervisor access for <%= agent.full_name %>?');"><input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                            <input type="hidden" name="username" value="<%= agent.username %>">
+                            <button type="submit" class="<%= agent.is_supervisor === 1 ? 'bg-violet-600 hover:bg-violet-500 text-white' : 'bg-slate-700 hover:bg-slate-600 text-slate-200' %> px-3 py-1.5 rounded text-xs font-semibold transition"><%= agent.is_supervisor === 1 ? 'Supervisor: On (click to disable)' : 'Enable Supervisor' %></button>
+                        </form>
+                        <% } %>
                     
                     </div>
                     </div>

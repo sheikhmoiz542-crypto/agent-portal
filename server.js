@@ -124,6 +124,11 @@ db.serialize(() => {
     db.run(`ALTER TABLE users ADD COLUMN active INTEGER DEFAULT 1`, () => {});
     db.run(`ALTER TABLE users ADD COLUMN deleted_at INTEGER`, () => {});
     db.run(`ALTER TABLE users ADD COLUMN deleted_by TEXT`, () => {});
+    // Supervisor access flag (2026-12-17): an agent with this flag keeps the
+    // normal agent portal and additionally gets the limited Supervisor Portal
+    // (today's team links/counts + weekly schedule editor, own schedule locked).
+    // Default off for everyone; owner toggles it per agent.
+    db.run(`ALTER TABLE users ADD COLUMN is_supervisor INTEGER DEFAULT 0`, () => {});
     db.run(`CREATE TABLE IF NOT EXISTS audit_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         actor_username TEXT,
@@ -276,13 +281,13 @@ app.get('/', (req, res) => {
 function loadAuth(req, res, next) {
     const c = req.signedCookies || {};
     if (!c.auth_user) { req.auth = { user: null, role: null }; return next(); }
-    db.get(`SELECT id, username, full_name, role, session_version, active FROM users WHERE username = ?`, [c.auth_user], (err, row) => {
+    db.get(`SELECT id, username, full_name, role, session_version, active, COALESCE(is_supervisor,0) AS is_supervisor FROM users WHERE username = ?`, [c.auth_user], (err, row) => {
         if (err || !row || row.active === 0 || String(row.session_version || 0) !== String(c.auth_version || '0')) {
             clearAuthCookies(res);
             req.auth = { user: null, role: null };
             return next();
         }
-        req.auth = { user: row.username, role: row.role, userId: row.id, fullName: row.full_name };
+        req.auth = { user: row.username, role: row.role, userId: row.id, fullName: row.full_name, isSupervisor: row.is_supervisor === 1 };
         next();
     });
 }
@@ -312,6 +317,16 @@ function requireManager(req, res, next) {  // manager OR owner
 }
 function requireOwner(req, res, next) {
     if (getAuth(req).role === 'owner') return next();
+    return res.redirect('/login');
+}
+// Supervisor Portal: owner/manager (for testing/oversight) or an active agent
+// whose supervisor flag the owner has switched on. Nobody else. This grants
+// no other manager powers — each supervisor route is gated separately.
+function requireSupervisor(req, res, next) {
+    const auth = getAuth(req);
+    if (auth.role === 'owner' || auth.role === 'manager') return next();
+    if (auth.role === 'agent' && auth.isSupervisor) return next();
+    if (req.path.startsWith('/api/')) return res.status(403).json({ ok: false, error: 'Supervisor access required.' });
     return res.redirect('/login');
 }
 
@@ -628,7 +643,11 @@ app.get('/agent/:username', blockAgentOnMobile, (req, res) => {
                             recentLinks: recentLinks || [],
                             recoveryCode: recoveryCode,
                             recoveryCodeSet: recoveryCodeSet,
-                            eod: eod
+                            eod: eod,
+                            // Supervisor Portal menu item: only when this agent has
+                            // supervisor access and the viewer is the agent himself
+                            // or manager/owner (so the owner can test via manager view).
+                            supervisorAccess: !!(user.is_supervisor === 1 && (ownPage || loggedRole === 'manager' || loggedRole === 'owner'))
                         });
                         // EOD report button: agents on their own page, plus manager/owner
                         // when viewing an agent page (owner's order, 2026-11-30).
@@ -1252,6 +1271,176 @@ app.get('/api/manager-live', requireManager, (req, res) => {
                     res.json({ ok: true, total: row ? row.c : 0, links: rows || [], breaksLive: liveBreaks || [], breaksToday: breakToday || [] });
                 });
             });
+        });
+    });
+});
+
+// --- Supervisor Portal (2026-12-17, Jared-only test first) ---
+// A supervisor is a normal agent with is_supervisor=1 (owner toggles it). He
+// keeps his own agent portal and additionally sees today's team work and can
+// update other agents' weekly schedules. His OWN schedule is locked for him.
+// Owner/manager may open the page for testing/oversight. No other manager
+// powers are granted: no add/deactivate, no password resets, no link
+// delete/edit, no Quality Check, no backup.
+function supervisorTimeStr(ms) {
+    if (!ms) return '—';
+    return new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'Asia/Karachi', hour: '2-digit', minute: '2-digit' });
+}
+function getSupervisorToday(agentFilter, cb) {
+    const shiftDate = getShiftDate();
+    db.all(`SELECT u.username, u.full_name,
+            SUM(CASE WHEN l.id IS NOT NULL AND COALESCE(l.is_followup,0)=0 THEN 1 ELSE 0 END) AS links,
+            SUM(CASE WHEN COALESCE(l.is_followup,0)=1 THEN 1 ELSE 0 END) AS followups,
+            COUNT(l.id) AS total
+        FROM users u LEFT JOIN links l ON l.username = u.username AND l.date = ?
+        WHERE u.role = 'agent' AND COALESCE(u.active,1) = 1
+        GROUP BY u.username ORDER BY total DESC, u.full_name ASC`, [shiftDate], (err, summaryRows) => {
+        const summary = summaryRows || [];
+        const team = summary.reduce((t, r) => ({ links: t.links + (r.links || 0), followups: t.followups + (r.followups || 0), total: t.total + (r.total || 0) }), { links: 0, followups: 0, total: 0 });
+        let where = ` WHERE date = ?`;
+        const params = [shiftDate];
+        if (agentFilter) { where += ` AND username = ?`; params.push(agentFilter); }
+        db.get(`SELECT COUNT(*) AS c FROM links${where}`, params, (cErr, countRow) => {
+            db.all(`SELECT id, username, full_name, link, is_followup, submitted_at FROM links${where} ORDER BY id DESC LIMIT 100`, params, (lErr, linkRows) => {
+                const links = (linkRows || []).map(r => ({ ...r, timeStr: supervisorTimeStr(r.submitted_at) }));
+                cb({ shiftDate, summary, team, links, linksTotal: countRow ? countRow.c : 0 });
+            });
+        });
+    });
+}
+
+app.get('/supervisor', blockAgentOnMobile, requireSupervisor, (req, res) => {
+    const auth = getAuth(req);
+    const selectedWeek = normalizeWeekStartStr(req.query.week || '');
+    const curWeek = getWeekStart(new Date());
+    db.all(`SELECT username, full_name, mon, tue, wed, thu, fri, sat, sun, COALESCE(is_supervisor,0) AS is_supervisor FROM users WHERE role = 'agent' AND COALESCE(active,1) = 1 ORDER BY full_name`, (err, agents) => {
+        const agentList = agents || [];
+        const requestedAgent = String(req.query.agent || '').trim();
+        const selectedAgent = agentList.some(a => a.username === requestedAgent) ? requestedAgent : '';
+        getSupervisorToday(selectedAgent, (today) => {
+            db.all(`SELECT username, mon, tue, wed, thu, fri, sat, sun FROM schedules WHERE week_start = ?`, [selectedWeek], (sErr, schedRows) => {
+                const weekSchedules = {};
+                (schedRows || []).forEach(r => { weekSchedules[r.username] = r; });
+                agentList.forEach(a => {
+                    if (!weekSchedules[a.username]) {
+                        weekSchedules[a.username] = { mon: a.mon, tue: a.tue, wed: a.wed, thu: a.thu, fri: a.fri, sat: a.sat, sun: a.sun };
+                    }
+                });
+                const isAgentActor = auth.role === 'agent';
+                res.render('supervisor', {
+                    fullName: auth.fullName || auth.user,
+                    actorUsername: auth.user,
+                    actorRole: auth.role,
+                    shiftDate: today.shiftDate,
+                    summary: today.summary,
+                    team: today.team,
+                    links: today.links,
+                    linksTotal: today.linksTotal,
+                    agents: agentList,
+                    selectedAgent,
+                    selectedWeek,
+                    weekLabel: formatWeekLabel(selectedWeek),
+                    isCurrentWeek: selectedWeek === curWeek,
+                    prevWeek: addDaysStr(selectedWeek, -7),
+                    nextWeek: addDaysStr(selectedWeek, 7),
+                    weekSchedules,
+                    lockedUsername: isAgentActor ? auth.user : null,
+                    backHref: isAgentActor ? `/agent/${auth.user}` : '/manager',
+                    backLabel: isAgentActor ? 'Back to Agent Portal' : 'Back to Manager Portal',
+                    success: req.query.success || null,
+                    error: req.query.error || null
+                });
+            });
+        });
+    });
+});
+
+// Live refresh for the supervisor page (summary + today's links), polled ~15s.
+app.get('/api/supervisor-live', requireSupervisor, (req, res) => {
+    const requestedAgent = String(req.query.agent || '').trim();
+    const agentFilter = /^[a-z0-9._-]{1,64}$/i.test(requestedAgent) ? requestedAgent : '';
+    getSupervisorToday(agentFilter, (today) => {
+        res.json({ ok: true, shiftDate: today.shiftDate, summary: today.summary, team: today.team, links: today.links, linksTotal: today.linksTotal });
+    });
+});
+
+// Save ONE agent's schedule for one week (supervisor version of the manager
+// AJAX save). A supervisor agent can never save his OWN schedule.
+app.post('/api/supervisor/save-agent-schedule', blockAgentOnMobile, requireSupervisor, (req, res) => {
+    const auth = getAuth(req);
+    const username = (req.body.username || '').trim();
+    const rawWeek = (req.body.week || '').trim();
+    if (!username || !/^\d{4}-\d{2}-\d{2}$/.test(rawWeek)) {
+        return res.status(400).json({ ok: false, error: 'bad input' });
+    }
+    if (auth.role === 'agent' && username === auth.user) {
+        return res.status(403).json({ ok: false, error: 'You cannot update your own schedule.' });
+    }
+    const weekStart = normalizeWeekStartStr(rawWeek);
+    const validated = validateScheduleDays(req.body);
+    if (validated.error) return res.status(400).json({ ok: false, error: validated.error });
+    db.get(`SELECT username FROM users WHERE username = ? AND role = 'agent' AND COALESCE(active,1) = 1`, [username], (err, row) => {
+        if (err || !row) return res.status(400).json({ ok: false, error: 'unknown agent' });
+        const d = validated.days;
+        const days = [d.mon, d.tue, d.wed, d.thu, d.fri, d.sat, d.sun];
+        db.get(`SELECT mon, tue, wed, thu, fri, sat, sun FROM schedules WHERE username = ? AND week_start = ?`, [username, weekStart], (bErr, before) => {
+            db.run(`INSERT OR REPLACE INTO schedules (username, week_start, mon, tue, wed, thu, fri, sat, sun)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [username, weekStart, ...days], (err) => {
+                    if (err) return res.status(500).json({ ok: false });
+                    logAudit(req, 'schedule.agent_update', 'user', username, { week: weekStart, before: before || null, after: d, source: 'supervisor' });
+                    if (weekStart === getWeekStart(new Date())) {
+                        db.run(`UPDATE users SET mon = ?, tue = ?, wed = ?, thu = ?, fri = ?, sat = ?, sun = ? WHERE username = ?`,
+                            [...days, username], () => res.json({ ok: true }));
+                    } else {
+                        res.json({ ok: true });
+                    }
+                });
+        });
+    });
+});
+
+// Add the next schedule week from the supervisor page (same copy-forward
+// behaviour as the manager page, audit-logged with source 'supervisor').
+app.post('/supervisor/add-week', blockAgentOnMobile, requireSupervisor, (req, res) => {
+    const curWeek = getWeekStart(new Date());
+    db.get(`SELECT MAX(week_start) AS m FROM schedules`, (err, row) => {
+        const latest = (row && row.m && row.m >= curWeek) ? row.m : curWeek;
+        const next = addDaysStr(latest, 7);
+        db.all(`SELECT username, mon, tue, wed, thu, fri, sat, sun FROM schedules WHERE week_start = ?`, [latest], (sErr, schedRows) => {
+            db.all(`SELECT username, mon, tue, wed, thu, fri, sat, sun FROM users WHERE role = 'agent' AND COALESCE(active,1) = 1`, (aErr, agents) => {
+                const map = {};
+                (schedRows || []).forEach(r => { map[r.username] = r; });
+                const list = agents || [];
+                if (list.length === 0) return res.redirect('/supervisor?week=' + next);
+                let pending = list.length;
+                list.forEach(a => {
+                    const src = map[a.username] || a;
+                    db.run(`INSERT OR IGNORE INTO schedules (username, week_start, mon, tue, wed, thu, fri, sat, sun)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        [a.username, next, src.mon, src.tue, src.wed, src.thu, src.fri, src.sat, src.sun], () => {
+                            if (--pending === 0) {
+                                logAudit(req, 'schedule.add_week', 'schedule', next, { from: latest, to: next, agents: list.length, source: 'supervisor' });
+                                res.redirect('/supervisor?week=' + next + '&success=' + encodeURIComponent('New week added: ' + formatWeekLabel(next) + ' (copied from previous week).'));
+                            }
+                        });
+                });
+            });
+        });
+    });
+});
+
+// Owner-only: switch an agent's supervisor access on/off. The manager cannot
+// see or use this — only the owner decides who gets supervisor access.
+app.post('/toggle-supervisor', requireOwner, (req, res) => {
+    const username = (req.body.username || '').trim();
+    db.get(`SELECT username, full_name, COALESCE(is_supervisor,0) AS is_supervisor FROM users WHERE username = ? AND role = 'agent' AND COALESCE(active,1) = 1`, [username], (err, row) => {
+        if (err || !row) return res.redirect('/manager?error=' + encodeURIComponent('Agent not found.'));
+        const enabled = row.is_supervisor === 1 ? 0 : 1;
+        db.run(`UPDATE users SET is_supervisor = ? WHERE username = ?`, [enabled, username], (uErr) => {
+            if (uErr) return res.redirect('/manager?error=' + encodeURIComponent('Failed to update supervisor access.'));
+            logAudit(req, 'supervisor.toggle', 'user', username, { enabled: enabled === 1 });
+            res.redirect('/manager?success=' + encodeURIComponent(`Supervisor access ${enabled ? 'enabled' : 'disabled'} for ${row.full_name}.`));
         });
     });
 });

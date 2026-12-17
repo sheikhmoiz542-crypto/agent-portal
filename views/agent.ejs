@@ -24,6 +24,9 @@
                 <% if (username === 'jared') { %>
                 <a href="/quality-scores?agent=<%= username %>" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition">Quality Scores</a>
                 <% } %>
+                <% if (typeof supervisorAccess !== 'undefined' && supervisorAccess) { %>
+                <a href="/supervisor" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition">Supervisor Portal</a>
+                <% } %>
                 <button type="button" data-theme-toggle class="theme-toggle flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition"></button>
                 <button type="button" onclick="openPwModal()" class="flex items-center gap-2 w-full text-left px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-slate-700 transition">Change Password</button>
                 <form action="/generate-recovery-code" method="POST"<% if (recoveryCodeSet) { %> onsubmit="return confirm('Generate a new recovery code? The old one will stop working.');"<% } %>><input type="hidden" name="_csrf" value="<%= csrfToken %>">
