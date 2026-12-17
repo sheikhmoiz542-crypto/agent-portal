@@ -1220,7 +1220,9 @@ app.get('/manager', requireManager, (req, res) => {
 });
 
 // Printable team schedule preview for any week (?week=YYYY-MM-DD, Monday).
-app.get('/manager/preview-schedule', requireManager, (req, res) => {
+// Manager/owner, plus a supervisor-flagged agent (read-only preview only —
+// this grants no other manager powers).
+app.get('/manager/preview-schedule', blockAgentOnMobile, requireSupervisor, (req, res) => {
     const week = normalizeWeekStartStr(req.query.week || '');
     const curWeek = getWeekStart(new Date());
     db.all(`SELECT * FROM users WHERE role = 'agent' AND COALESCE(active,1) = 1 ORDER BY full_name`, (err, agents) => {
@@ -1233,11 +1235,14 @@ app.get('/manager/preview-schedule', requireManager, (req, res) => {
             });
             db.all(`SELECT DISTINCT week_start FROM schedules WHERE week_start >= ? ORDER BY week_start`, [curWeek], (err, weekRows) => {
                 const weeks = (weekRows || []).map(r => ({ week_start: r.week_start, label: formatWeekLabel(r.week_start), isCurrent: r.week_start === curWeek }));
+                const isSupervisorAgent = getAuth(req).role === 'agent';
                 res.render('schedule-preview', {
                     agents: agents || [],
                     scheduleRange: formatWeekLabel(week),
                     selectedWeek: week,
-                    weeks: weeks
+                    weeks: weeks,
+                    backHref: isSupervisorAgent ? '/supervisor' : '/manager#schedules',
+                    backLabel: isSupervisorAgent ? 'Back to Supervisor Portal' : 'Back to Manager'
                 });
             });
         });
